@@ -799,6 +799,15 @@ config KEYBOARD_MTK_PMIC
 	  To compile this driver as a module, choose M here: the
 	  module will be called pmic-keys.
 
+config KEYBOARD_MT6755_KEYS
+	tristate "MediaTek MT6755 (Meizu M5 Note) keys"
+	depends on OF && HAS_IOMEM
+	help
+	  Say Y here to enable the power, home and volume keys on the Meizu
+	  M5 Note (MT6755 / MT6351).  Power and home are read from the PMIC
+	  regmap, volume keys from the MT6755 KPD block.  Both are polled
+	  because the MT6351 IRQ domain is not available in this tree.
+
 config KEYBOARD_CYPRESS_SF
 	tristate "Cypress StreetFighter touchkey support"
 	depends on I2C

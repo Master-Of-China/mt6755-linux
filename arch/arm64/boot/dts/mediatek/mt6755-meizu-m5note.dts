@@ -40,6 +40,16 @@
 		default-brightness-level = <92>;	/* about LK's duty 236 */
 		status = "okay";
 	};
+
+	/* KPD: volume +/- come from KP_MEM1 bits 0/1.  LK leaves KP_EN=1,
+	 * KP_SEL=0x1c70, KP_DEBOUNCE=0x0400, so we only read the state.
+	 * Power/home are handled through the MT6351 pwrap regmap by the
+	 * same driver. */
+	keys: keypad@10010000 {
+		compatible = "mediatek,mt6755-keys";
+		reg = <0 0x10010000 0 0x1000>;
+		status = "okay";
+	};
 };
 
 / {

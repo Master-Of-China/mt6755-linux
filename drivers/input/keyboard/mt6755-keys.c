@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * mt6755-keys.c -- buttons for the Meizu M5 Note (MT6755 / MT6351).
+ *
+ * Two different pieces of hardware are involved on this board:
+ *
+ *  - POWER and HOME are wired to the MT6351 PMIC.  Their debounced state
+ *    lives in MT6351_TOPSTATUS (0x220): bit1 = PWRKEY_DEB, bit2 =
+ *    HOMEKEY_DEB, active low (1 = released, 0 = pressed).  The PMIC IRQ
+ *    domain is disabled in this fork, so we poll the regmap of the pwrap
+ *    (1000d000.pwrap) instead of using mtk-pmic-keys.
+ *
+ *  - VOLUME +/- are scanned by the MediaTek KPD block at 0x10010000.
+ *    LK already enables it (KP_EN=1) and programs KP_SEL=0x1c70 (3x3
+ *    matrix).  KP_MEM1 bit0/bit1 are the first two entries of the stock
+ *    kpd-hw-init-map: 0x72 = KEY_VOLUMEDOWN, 0x73 = KEY_VOLUMEUP.
+ *
+ * This is a platform driver so that it is built together with the kernel
+ * and can defer probing until the pwrap regmap is available.
+ */
+
+#include <linux/module.h>
+#include <linux/io.h>
+#include <linux/input.h>
+#include <linux/regmap.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/workqueue.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+
+#define DRV_NAME "mt6755-keys"
+
+/* KPD (keypad) MMIO registers, 16-bit */
+#define KP_MEM1		0x04
+#define KP_MEM5		0x14
+#define KP_DEBOUNCE	0x18
+#define KP_SEL		0x20
+#define KP_EN		0x24
+
+/* MT6351 PMIC registers, 16-bit, accessed through the pwrap regmap */
+#define MT6351_TOPSTATUS	0x0220
+#define PWRKEY_DEB_BIT		1
+#define HOMEKEY_DEB_BIT		2
+
+enum {
+	KEY_IDX_POWER = 0,
+	KEY_IDX_HOME,
+	KEY_IDX_VOLDOWN,
+	KEY_IDX_VOLUP,
+	KEY_IDX_COUNT,
+};
+
+struct mtk_key_state {
+	unsigned int code;
+	bool pressed;		/* last reported state */
+	bool candidate;		/* raw state seen in the current run */
+	u8 stable;		/* consecutive samples agreeing with candidate */
+	unsigned long events;	/* number of transitions reported */
+};
+
+struct mt6755_keys {
+	struct device *dev;
+	void __iomem *kp_base;
+	struct regmap *regmap;
+	struct input_dev *input;
+	struct delayed_work work;
+	struct dentry *debug_dir;
+	struct mtk_key_state keys[KEY_IDX_COUNT];
+	u16 mem[5];
+	u16 kp_en;
+	u16 kp_sel;
+	u16 kp_debounce;
+	u32 topstatus;
+	unsigned int poll_ms;
+};
+
+static unsigned int poll_ms = 20;
+module_param(poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "polling interval in ms (default 20)");
+
+static int vol_down_bit = 0;
+module_param(vol_down_bit, int, 0644);
+MODULE_PARM_DESC(vol_down_bit, "KP_MEM1 bit for KEY_VOLUMEDOWN (default 0)");
+
+static int vol_up_bit = 1;
+module_param(vol_up_bit, int, 0644);
+MODULE_PARM_DESC(vol_up_bit, "KP_MEM1 bit for KEY_VOLUMEUP (default 1)");
+
+/* Two consecutive identical samples needed to accept a state change. */
+static void update_key(struct mt6755_keys *k, int idx, bool raw)
+{
+	struct mtk_key_state *s = &k->keys[idx];
+
+	if (raw == s->candidate) {
+		if (s->stable < 2)
+			s->stable++;
+	} else {
+		s->candidate = raw;
+		s->stable = 1;
+	}
+
+	if (s->stable >= 2 && s->pressed != s->candidate) {
+		s->pressed = s->candidate;
+		input_report_key(k->input, s->code, s->pressed);
+		s->events++;
+	}
+}
+
+static void mt6755_keys_poll(struct work_struct *work)
+{
+	struct mt6755_keys *k = container_of(work, struct mt6755_keys, work.work);
+	u32 top;
+	int i;
+
+	if (k->regmap && regmap_read(k->regmap, MT6351_TOPSTATUS, &top) == 0) {
+		k->topstatus = top;
+		update_key(k, KEY_IDX_POWER, !(top & BIT(PWRKEY_DEB_BIT)));
+		update_key(k, KEY_IDX_HOME, !(top & BIT(HOMEKEY_DEB_BIT)));
+	}
+
+	if (k->kp_base) {
+		for (i = 0; i < 5; i++)
+			k->mem[i] = readw(k->kp_base + KP_MEM1 + i * 2);
+		k->kp_debounce = readw(k->kp_base + KP_DEBOUNCE);
+		k->kp_en = readw(k->kp_base + KP_EN);
+		k->kp_sel = readw(k->kp_base + KP_SEL);
+
+		update_key(k, KEY_IDX_VOLDOWN,
+			   !(k->mem[0] & BIT(vol_down_bit & 0xf)));
+		update_key(k, KEY_IDX_VOLUP,
+			   !(k->mem[0] & BIT(vol_up_bit & 0xf)));
+	}
+
+	input_sync(k->input);
+	schedule_delayed_work(&k->work, msecs_to_jiffies(k->poll_ms));
+}
+
+static int keys_debug_show(struct seq_file *m, void *v)
+{
+	struct mt6755_keys *k = m->private;
+
+	seq_printf(m, "topstatus   = 0x%04x  (pwr=%d home=%d)\n",
+		   k->topstatus,
+		   !(k->topstatus & BIT(PWRKEY_DEB_BIT)),
+		   !(k->topstatus & BIT(HOMEKEY_DEB_BIT)));
+	seq_printf(m, "kp_en       = 0x%04x\n", k->kp_en);
+	seq_printf(m, "kp_sel      = 0x%04x\n", k->kp_sel);
+	seq_printf(m, "kp_debounce = 0x%04x\n", k->kp_debounce);
+	seq_printf(m, "KP_MEM1..5  = 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x\n",
+		   k->mem[0], k->mem[1], k->mem[2], k->mem[3], k->mem[4]);
+	seq_printf(m, "bits: mem1[bit%d]=voldown mem1[bit%d]=volup\n",
+		   vol_down_bit & 0xf, vol_up_bit & 0xf);
+	seq_printf(m, "keys: power=%d home=%d voldown=%d volup=%d\n",
+		   k->keys[KEY_IDX_POWER].pressed,
+		   k->keys[KEY_IDX_HOME].pressed,
+		   k->keys[KEY_IDX_VOLDOWN].pressed,
+		   k->keys[KEY_IDX_VOLUP].pressed);
+	seq_printf(m, "events: power=%lu home=%lu voldown=%lu volup=%lu\n",
+		   k->keys[KEY_IDX_POWER].events,
+		   k->keys[KEY_IDX_HOME].events,
+		   k->keys[KEY_IDX_VOLDOWN].events,
+		   k->keys[KEY_IDX_VOLUP].events);
+	return 0;
+}
+
+static int keys_debug_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, keys_debug_show, inode->i_private);
+}
+
+static const struct file_operations keys_debug_fops = {
+	.open = keys_debug_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void mt6755_keys_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+static int mt6755_keys_probe(struct platform_device *pdev)
+{
+	struct mt6755_keys *k;
+	struct device_node *pwrap_np;
+	struct platform_device *pwrap_pdev;
+	struct resource *res;
+	int ret, i;
+
+	k = devm_kzalloc(&pdev->dev, sizeof(*k), GFP_KERNEL);
+	if (!k)
+		return -ENOMEM;
+	k->dev = &pdev->dev;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	k->kp_base = devm_ioremap_resource(&pdev->dev, res);
+	if (IS_ERR(k->kp_base))
+		return PTR_ERR(k->kp_base);
+
+	/* The pwrap owns the regmap we need for TOPSTATUS.  It may still be
+	 * probing when we are, so defer until its device and regmap exist. */
+	pwrap_np = of_find_compatible_node(NULL, NULL, "mediatek,mt6755-pwrap");
+	if (!pwrap_np)
+		return dev_err_probe(&pdev->dev, -ENODEV, "no mt6755-pwrap node\n");
+	pwrap_pdev = of_find_device_by_node(pwrap_np);
+	of_node_put(pwrap_np);
+	if (!pwrap_pdev)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "pwrap device not registered yet\n");
+	k->regmap = dev_get_regmap(&pwrap_pdev->dev, NULL);
+	put_device(&pwrap_pdev->dev);
+	if (!k->regmap)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "pwrap regmap not ready\n");
+
+	k->input = devm_input_allocate_device(&pdev->dev);
+	if (!k->input)
+		return -ENOMEM;
+	k->input->name = "mt6755-keys";
+	k->input->phys = "mt6755-keys/input0";
+	k->input->id.bustype = BUS_HOST;
+	k->input->id.vendor = 0x0001;
+	k->input->id.product = 0x0001;
+	k->input->id.version = 0x0001;
+	set_bit(EV_KEY, k->input->evbit);
+
+	k->keys[KEY_IDX_POWER].code = KEY_POWER;
+	k->keys[KEY_IDX_HOME].code = KEY_HOME;
+	k->keys[KEY_IDX_VOLDOWN].code = KEY_VOLUMEDOWN;
+	k->keys[KEY_IDX_VOLUP].code = KEY_VOLUMEUP;
+	for (i = 0; i < KEY_IDX_COUNT; i++)
+		set_bit(k->keys[i].code, k->input->keybit);
+
+	ret = input_register_device(k->input);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "input_register_device failed\n");
+
+	k->poll_ms = poll_ms ? poll_ms : 20;
+	k->debug_dir = debugfs_create_dir(DRV_NAME, NULL);
+	if (!IS_ERR_OR_NULL(k->debug_dir)) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6755_keys_debugfs_remove,
+					       k->debug_dir);
+		if (ret)
+			return ret;
+		debugfs_create_file("raw", 0444, k->debug_dir, k,
+				    &keys_debug_fops);
+	}
+
+	INIT_DELAYED_WORK(&k->work, mt6755_keys_poll);
+	platform_set_drvdata(pdev, k);
+	schedule_delayed_work(&k->work, 0);
+
+	dev_info(&pdev->dev, "power/home via PMIC 0x220, volume via KPD, poll %u ms\n",
+		 k->poll_ms);
+	return 0;
+}
+
+static int mt6755_keys_remove(struct platform_device *pdev)
+{
+	struct mt6755_keys *k = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&k->work);
+	return 0;
+}
+
+static const struct of_device_id mt6755_keys_of_match[] = {
+	{ .compatible = "mediatek,mt6755-keys" },
+	{ /* sentinel */ },
+};
+MODULE_DEVICE_TABLE(of, mt6755_keys_of_match);
+
+static struct platform_driver mt6755_keys_driver = {
+	.probe = mt6755_keys_probe,
+	.remove = mt6755_keys_remove,
+	.driver = {
+		.name = DRV_NAME,
+		.of_match_table = mt6755_keys_of_match,
+	},
+};
+module_platform_driver(mt6755_keys_driver);
+
+MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("Power/Home/Volume keys for MT6755 Meizu M5 Note");
