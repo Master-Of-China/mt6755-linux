@@ -12,18 +12,39 @@
 #include <linux/regmap.h>
 
 #define MT6351_RTC_BBPU		0x4000
+#define MT6351_RTC_PROT		0x4036
 #define MT6351_RTC_WRTGR	0x403c
-#define MT6351_BBPU_PWRDOWN	0x4309	/* key 0x43 | power-down bits */
+#define MT6351_BBPU_PWRDOWN	0x4309	/* key 0x43 | AUTO | PWREN */
+#define MT6351_PROT_UNLOCK1	0x586a
+#define MT6351_PROT_UNLOCK2	0x9136
+#define MT6351_BBPU_CBUSY	BIT(6)
 
 static struct regmap *mt6351_map;
+
+static void mt6351_write_trigger(void)
+{
+	unsigned int val;
+
+	regmap_write(mt6351_map, MT6351_RTC_WRTGR, 1);
+	regmap_read_poll_timeout(mt6351_map, MT6351_RTC_BBPU, val,
+				 !(val & MT6351_BBPU_CBUSY), 10, 100000);
+}
 
 static void mt6351_power_off(void)
 {
 	int i;
 
+	/* The vendor unlocks the RTC write interface before touching BBPU. */
+	regmap_write(mt6351_map, MT6351_RTC_PROT, MT6351_PROT_UNLOCK1);
+	mt6351_write_trigger();
+	regmap_write(mt6351_map, MT6351_RTC_PROT, MT6351_PROT_UNLOCK2);
+	mt6351_write_trigger();
+
+	/* Leave AUTO|PWREN set: this is what lets the PMIC RTC assert PWRBB
+	 * when a power-on alarm matches while the AP is off. */
 	for (i = 0; i < 10; i++) {
 		regmap_write(mt6351_map, MT6351_RTC_BBPU, MT6351_BBPU_PWRDOWN);
-		regmap_write(mt6351_map, MT6351_RTC_WRTGR, 1);
+		mt6351_write_trigger();
 		mdelay(100);
 	}
 	/* the stock kernel restarts if the PMIC did not cut the power */

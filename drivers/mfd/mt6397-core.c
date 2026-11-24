@@ -36,6 +36,10 @@
 #define MT6358_RTC_BASE		0x0588
 #define MT6358_RTC_SIZE		0x3c
 
+/* MT6351 RTC block, accessible through the pwrap regmap. */
+#define MT6351_RTC_BASE		0x4000
+#define MT6351_RTC_SIZE		0x3c
+
 #define MT6397_RTC_BASE		0xe000
 #define MT6397_RTC_SIZE		0x3e
 
@@ -69,6 +73,11 @@ static const struct resource mt6358_rtc_resources[] = {
 static const struct resource mt6397_rtc_resources[] = {
 	DEFINE_RES_MEM(MT6397_RTC_BASE, MT6397_RTC_SIZE),
 	DEFINE_RES_IRQ(MT6397_IRQ_RTC),
+};
+
+static const struct resource mt6351_rtc_resources[] = {
+	DEFINE_RES_MEM(MT6351_RTC_BASE, MT6351_RTC_SIZE),
+	DEFINE_RES_IRQ(MT6351_IRQ_RTC),
 };
 
 static const struct resource mt6358_keys_resources[] = {
@@ -179,6 +188,8 @@ static const struct mfd_cell mt6351_devs[] = {
 		.of_compatible = "mediatek,mt6351-regulator"
 	}, {
 		.name = "mt6351-rtc",
+		.num_resources = ARRAY_SIZE(mt6351_rtc_resources),
+		.resources = mt6351_rtc_resources,
 		.of_compatible = "mediatek,mt6351-rtc",
 	}, {
 		.name = "mt6351-sound",
@@ -254,21 +265,6 @@ static const struct mfd_cell mt6397_devs[] = {
 	}
 };
 
-static int mt6351_irq_init(struct mt6397_chip *chip)
-{
-	/*
-	 * MT6351 IRQ controller is not supported yet.
-	 * Do not fail MFD probe: BIF/fuel-gauge can work by polling.
-	 */
-	mutex_init(&chip->irqlock);
-	chip->irq_domain = NULL;
-
-	dev_info(chip->dev,
-			 "MT6351 IRQ domain disabled for now, polling children only\n");
-
-	return 0;
-}
-
 struct chip_data {
 	u32 cid_addr;
 	u32 cid_shift;
@@ -306,7 +302,8 @@ static const struct chip_data mt6351_core = {
 	.cid_shift = 8,
 	.cells = mt6351_devs,
 	.cell_size = ARRAY_SIZE(mt6351_devs),
-	.irq_init = mt6351_irq_init, /* Используем mt6358 как базу */
+	/* Four 16-bit banks, RTC is hwirq 9 (see mt6397-irq.c). */
+	.irq_init = mt6397_irq_init,
 };
 
 static const struct chip_data mt6358_core = {

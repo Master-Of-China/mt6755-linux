@@ -18,6 +18,27 @@
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
+/* MT6351 power-on alarm registers (the RTC block is at PMIC offset 0x4000) */
+#define RTC_PDN1                0x002c
+#define RTC_PDN1_PWRON_TIME     BIT(7)
+#define RTC_PDN2_PWRON_LOGO     BIT(15)
+#define RTC_PDN2_PWRON_MTH_MASK 0x000f
+#define RTC_PDN2_PWRON_YEA_MASK 0x7f00
+#define RTC_PDN2_PWRON_YEA_SHIFT 8
+
+#define RTC_SPAR0              0x0030
+#define RTC_SPAR0_PWRON_SEC_MASK 0x003f
+#define RTC_SPAR1              0x0032
+#define RTC_SPAR1_PWRON_MIN_MASK 0x003f
+#define RTC_SPAR1_PWRON_HOU_MASK 0x07c0
+#define RTC_SPAR1_PWRON_HOU_SHIFT 6
+#define RTC_SPAR1_PWRON_DOM_MASK 0xf800
+#define RTC_SPAR1_PWRON_DOM_SHIFT 11
+
+#define RTC_PROT               0x0036
+#define RTC_PROT_UNLOCK1       0x586a
+#define RTC_PROT_UNLOCK2       0x9136
+
 #define RTC_WRTGR_MT6358       0x003a
 #define RTC_WRTGR_MT6397       0x003c
 #define RTC_WRTGR_MT6323       RTC_WRTGR_MT6397
@@ -48,6 +69,13 @@
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
+/* The AL registers are 16-bit and stride 2 from RTC_AL_SEC */
+#define RTC_AL_MIN             (RTC_AL_SEC + 2)
+#define RTC_AL_HOU             (RTC_AL_SEC + 4)
+#define RTC_AL_DOM             (RTC_AL_SEC + 6)
+#define RTC_AL_DOW             (RTC_AL_SEC + 8)
+#define RTC_AL_MTH             (RTC_AL_SEC + 10)
+#define RTC_AL_YEA             (RTC_AL_SEC + 12)
 
 #define RTC_AL_SEC_MASK        0x003f
 #define RTC_AL_MIN_MASK        0x003f
@@ -81,6 +109,8 @@ struct mt6397_rtc {
 	int                     irq;
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
+	/* Captured at probe: set when the bootloader started us via RTC alarm */
+	bool                    booted_by_alarm;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

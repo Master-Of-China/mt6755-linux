@@ -257,8 +257,9 @@ static int mtk_eint_irq_request_resources(struct irq_data *d)
 	err = eint->gpio_xlate->get_gpio_n(eint->pctl, d->hwirq,
 					   &gpio_n, &gpio_c);
 	if (err < 0) {
-		dev_err(eint->dev, "Can not find pin\n");
-		return err;
+		/* Dedicated EINTs (no GPIO pin, e.g. MT6755 EINT150/PMIC INT)
+		 * need no gpiochip lock and no pinmux change. */
+		return 0;
 	}
 
 	err = gpiochip_lock_as_irq(gpio_c, gpio_n);
@@ -283,10 +284,9 @@ static void mtk_eint_irq_release_resources(struct irq_data *d)
 	struct gpio_chip *gpio_c;
 	unsigned int gpio_n;
 
-	eint->gpio_xlate->get_gpio_n(eint->pctl, d->hwirq, &gpio_n,
-				     &gpio_c);
-
-	gpiochip_unlock_as_irq(gpio_c, gpio_n);
+	if (eint->gpio_xlate->get_gpio_n(eint->pctl, d->hwirq, &gpio_n,
+					  &gpio_c) == 0)
+		gpiochip_unlock_as_irq(gpio_c, gpio_n);
 }
 
 static struct irq_chip mtk_eint_irq_chip = {

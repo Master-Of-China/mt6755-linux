@@ -4,8 +4,10 @@
 * Author: Tianping.Fang <tianping.fang@mediatek.com>
 */
 
+#include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/kstrtox.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -13,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
+#include <linux/sysfs.h>
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/mod_devicetable.h>
 
@@ -35,6 +38,115 @@ static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 			"failed to write WRTGR: %d\n", ret);
 
 	return ret;
+}
+
+/* The vendor RTC requires a two-key write unlock before changing the
+ * power-on alarm registers.  Each key write must be latched by WRTGR. */
+static int mtk_rtc_writeif_unlock(struct mt6397_rtc *rtc)
+{
+	int ret;
+
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_PROT,
+			   RTC_PROT_UNLOCK1);
+	if (ret)
+		return ret;
+	ret = mtk_rtc_write_trigger(rtc);
+	if (ret)
+		return ret;
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_PROT,
+			   RTC_PROT_UNLOCK2);
+	if (ret)
+		return ret;
+
+	return mtk_rtc_write_trigger(rtc);
+}
+
+/* Program the power-on alarm the same way the vendor HAL does:
+ *  - the AL comparators and IRQ_EN.ONESHOT_AL make the PMIC assert PWRBB
+ *    when the time matches (this also works while AP is powered off);
+ *  - PDN1.PWRON_TIME plus the time saved in PDN2/SPAR0/SPAR1 let the
+ *    preloader recognise BR_RTC=2 on the next boot.
+ * Must be called with rtc->lock held.  hw_tm is already in HW format
+ * (year since 1968, month 1..12). */
+static int mtk_rtc_program_poweron_alarm(struct mt6397_rtc *rtc,
+					 const struct rtc_time *hw_tm,
+					 bool enable)
+{
+	u32 pdn1, pdn2, spar0, spar1;
+	int ret;
+
+	ret = mtk_rtc_writeif_unlock(rtc);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
+				 RTC_AL_SEC_MASK, hw_tm->tm_sec);
+	ret |= regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_MIN,
+				  RTC_AL_MIN_MASK, hw_tm->tm_min);
+	ret |= regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_HOU,
+				  RTC_AL_HOU_MASK, hw_tm->tm_hour);
+	ret |= regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_DOM,
+				  RTC_AL_DOM_MASK, hw_tm->tm_mday);
+	ret |= regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_MTH,
+				  RTC_AL_MTH_MASK, hw_tm->tm_mon);
+	ret |= regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_YEA,
+				  RTC_AL_YEA_MASK, hw_tm->tm_year);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_AL_MASK,
+			   RTC_AL_MASK_DOW);
+	if (ret)
+		return ret;
+	ret = mtk_rtc_write_trigger(rtc);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+				 RTC_IRQ_EN_ONESHOT_AL,
+				 enable ? RTC_IRQ_EN_ONESHOT_AL : 0);
+	if (ret)
+		return ret;
+	ret = mtk_rtc_write_trigger(rtc);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_PDN2, &pdn2);
+	if (ret)
+		return ret;
+	pdn2 &= ~(RTC_PDN2_PWRON_MTH_MASK | RTC_PDN2_PWRON_YEA_MASK |
+		  RTC_PDN2_PWRON_LOGO);
+	pdn2 |= (hw_tm->tm_year << RTC_PDN2_PWRON_YEA_SHIFT) |
+		(hw_tm->tm_mon & RTC_PDN2_PWRON_MTH_MASK);
+	/* Arming a new alarm must clear the "already fired" flag; the same
+	 * register was deliberately only read (never cleared) at probe. */
+	pdn2 &= ~RTC_PDN2_PWRON_ALARM;
+
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR0, &spar0);
+	if (ret)
+		return ret;
+	spar0 = (spar0 & ~RTC_SPAR0_PWRON_SEC_MASK) | hw_tm->tm_sec;
+	spar1 = (hw_tm->tm_mday << RTC_SPAR1_PWRON_DOM_SHIFT) |
+		(hw_tm->tm_hour << RTC_SPAR1_PWRON_HOU_SHIFT) |
+		(hw_tm->tm_min & RTC_SPAR1_PWRON_MIN_MASK);
+
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_PDN2, pdn2);
+	ret |= regmap_write(rtc->regmap, rtc->addr_base + RTC_SPAR1, spar1);
+	ret |= regmap_write(rtc->regmap, rtc->addr_base + RTC_SPAR0, spar0);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_PDN1, &pdn1);
+	if (ret)
+		return ret;
+	pdn1 &= ~RTC_PDN1_PWRON_TIME;
+	if (enable)
+		pdn1 |= RTC_PDN1_PWRON_TIME;
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_PDN1, pdn1);
+	if (ret)
+		return ret;
+
+	return mtk_rtc_write_trigger(rtc);
 }
 
 static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
@@ -257,6 +369,96 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+/* The MT6351 cell has no alarm IRQ: its PMIC IRQ domain is disabled in
+ * this tree.  Keep wall-clock time working and only drop the alarm
+ * callbacks in that case. */
+static const struct rtc_class_ops mtk_rtc_ops_noirq = {
+	.read_time = mtk_rtc_read_time,
+	.set_time  = mtk_rtc_set_time,
+};
+
+/* ---- power-on alarm (wake the phone from a powered-off state) ---- */
+
+static ssize_t poweron_alarm_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev->parent);
+	struct rtc_time tm = {};
+	u32 pdn1, pdn2, spar0, spar1;
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_PDN1, &pdn1);
+	ret |= regmap_read(rtc->regmap, rtc->addr_base + RTC_PDN2, &pdn2);
+	ret |= regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR0, &spar0);
+	ret |= regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR1, &spar1);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+
+	if (!(pdn1 & RTC_PDN1_PWRON_TIME))
+		return sysfs_emit(buf, "0\n");
+
+	tm.tm_sec  = spar0 & RTC_SPAR0_PWRON_SEC_MASK;
+	tm.tm_min  = spar1 & RTC_SPAR1_PWRON_MIN_MASK;
+	tm.tm_hour = (spar1 & RTC_SPAR1_PWRON_HOU_MASK) >>
+		     RTC_SPAR1_PWRON_HOU_SHIFT;
+	tm.tm_mday = (spar1 & RTC_SPAR1_PWRON_DOM_MASK) >>
+		     RTC_SPAR1_PWRON_DOM_SHIFT;
+	tm.tm_mon  = (pdn2 & RTC_PDN2_PWRON_MTH_MASK) - 1;
+	tm.tm_year = ((pdn2 & RTC_PDN2_PWRON_YEA_MASK) >>
+		      RTC_PDN2_PWRON_YEA_SHIFT) + RTC_MIN_YEAR_OFFSET;
+
+	return sysfs_emit(buf, "%lld\n",
+			  (long long)rtc_tm_to_time64(&tm));
+}
+
+static ssize_t poweron_alarm_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t len)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev->parent);
+	struct rtc_time tm;
+	unsigned long long secs;
+	int ret;
+
+	ret = kstrtoull(buf, 0, &secs);
+	if (ret)
+		return ret;
+
+	rtc_time64_to_tm((time64_t)secs, &tm);
+	/* Convert to the MTK hardware format: year since 1968, month 1..12 */
+	tm.tm_year -= RTC_MIN_YEAR_OFFSET;
+	tm.tm_mon += 1;
+
+	mutex_lock(&rtc->lock);
+	ret = mtk_rtc_program_poweron_alarm(rtc, &tm, secs != 0);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+
+	return len;
+}
+
+static DEVICE_ATTR_RW(poweron_alarm);
+
+static ssize_t boot_alarm_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%d\n", rtc->booted_by_alarm);
+}
+
+static DEVICE_ATTR_RO(boot_alarm);
+
+static struct attribute *mtk_rtc_attrs[] = {
+	&dev_attr_poweron_alarm.attr,
+	&dev_attr_boot_alarm.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mtk_rtc);
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -275,35 +477,58 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 
 	rtc->data = of_device_get_match_data(&pdev->dev);
 
-	rtc->irq = platform_get_irq(pdev, 0);
-	if (rtc->irq < 0)
-		return rtc->irq;
+	/* Keep the optional fallback for configurations without a PMIC IRQ
+	 * domain; with the MT6351 domain enabled this returns hwirq 9. */
+	rtc->irq = platform_get_irq_optional(pdev, 0);
 
 	rtc->regmap = mt6397_chip->regmap;
 	mutex_init(&rtc->lock);
 
 	platform_set_drvdata(pdev, rtc);
 
+	/* The bootloader sets PDN2.PWRON_ALARM when it recognised a power-on
+	 * alarm.  Capture it before we ever clear that bit ourselves. */
+	{
+		u32 pdn2;
+
+		if (!regmap_read(rtc->regmap, rtc->addr_base + RTC_PDN2,
+				 &pdn2) && (pdn2 & RTC_PDN2_PWRON_ALARM))
+			rtc->booted_by_alarm = true;
+	}
+
 	rtc->rtc_dev = devm_rtc_allocate_device(&pdev->dev);
 	if (IS_ERR(rtc->rtc_dev))
 		return PTR_ERR(rtc->rtc_dev);
 
-	ret = devm_request_threaded_irq(&pdev->dev, rtc->irq, NULL,
-					mtk_rtc_irq_handler_thread,
-					IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
-					"mt6397-rtc", rtc);
+	if (rtc->irq >= 0) {
+		ret = devm_request_threaded_irq(&pdev->dev, rtc->irq, NULL,
+						mtk_rtc_irq_handler_thread,
+						IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
+						"mt6397-rtc", rtc);
+		if (ret) {
+			dev_err(&pdev->dev,
+				"Failed to request alarm IRQ: %d: %d\n",
+				rtc->irq, ret);
+			return ret;
+		}
 
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to request alarm IRQ: %d: %d\n",
-			rtc->irq, ret);
-		return ret;
+		device_init_wakeup(&pdev->dev, 1);
 	}
 
-	device_init_wakeup(&pdev->dev, 1);
+	rtc->rtc_dev->ops = rtc->irq >= 0 ? &mtk_rtc_ops : &mtk_rtc_ops_noirq;
 
-	rtc->rtc_dev->ops = &mtk_rtc_ops;
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	if (ret)
+		return ret;
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_device_add_groups(&rtc->rtc_dev->dev, mtk_rtc_groups);
+	if (ret)
+		return ret;
+
+	if (rtc->booted_by_alarm)
+		dev_info(&pdev->dev, "booted by RTC power-on alarm\n");
+
+	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -311,7 +536,7 @@ static int mt6397_rtc_suspend(struct device *dev)
 {
 	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (rtc->irq >= 0 && device_may_wakeup(dev))
 		enable_irq_wake(rtc->irq);
 
 	return 0;
@@ -321,7 +546,7 @@ static int mt6397_rtc_resume(struct device *dev)
 {
 	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (rtc->irq >= 0 && device_may_wakeup(dev))
 		disable_irq_wake(rtc->irq);
 
 	return 0;
@@ -339,8 +564,14 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6397,
 };
 
+/* MT6351 uses the same RTC register map (base 0x4000, WRTGR 0x3c). */
+static const struct mtk_rtc_data mt6351_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6397,
+};
+
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6351-rtc", .data = &mt6351_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
 	{ }

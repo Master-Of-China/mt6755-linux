@@ -184,10 +184,19 @@ pwrap: pwrap@1000d000 {
 
     pmic: mt6351 {
         compatible = "mediatek,mt6351", "mediatek,mt6353-pmic";
-        interrupt-parent = <&gic>;
-		interrupts = <GIC_SPI 150 IRQ_TYPE_LEVEL_HIGH>;
+        /* PMIC INT pin is wired to EINT 150 (the EINT controller itself
+         * hangs off GIC SPI 155), not to GIC SPI 150. */
+        interrupt-parent = <&pio>;
+		interrupts = <150 IRQ_TYPE_LEVEL_HIGH>;
         interrupt-controller;
         #interrupt-cells = <2>;
+
+		/* Battery-backed RTC lives at PMIC offset 0x4000.  The register
+		 * window is supplied by the MFD cell, no IRQ (PMIC IRQ domain
+		 * is disabled in this tree). */
+		rtc: rtc {
+			compatible = "mediatek,mt6351-rtc";
+		};
 
 		mt6351_battery: battery {
 			compatible = "mediatek,mt6351-battery";

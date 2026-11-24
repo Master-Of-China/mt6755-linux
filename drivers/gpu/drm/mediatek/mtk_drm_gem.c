@@ -4,6 +4,7 @@
  */
 
 #include <linux/dma-buf.h>
+#include <linux/dma-direction.h>
 
 #include <drm/drm.h>
 #include <drm/drm_device.h>
@@ -104,7 +105,7 @@ void mtk_drm_gem_free_object(struct drm_gem_object *obj)
 
 	if (mtk_gem->sg)
 		drm_prime_gem_destroy(obj, mtk_gem->sg);
-	else
+	if (mtk_gem->cookie)
 		dma_free_attrs(priv->dma_dev, obj->size, mtk_gem->cookie,
 			       mtk_gem->dma_addr, mtk_gem->dma_attrs);
 
@@ -205,12 +206,43 @@ struct sg_table *mtk_gem_prime_get_sg_table(struct drm_gem_object *obj)
 struct drm_gem_object *mtk_gem_prime_import_sg_table(struct drm_device *dev,
 			struct dma_buf_attachment *attach, struct sg_table *sg)
 {
+	struct mtk_drm_private *priv = dev->dev_private;
 	struct mtk_drm_gem_obj *mtk_gem;
+	struct iosys_map map = {};
+	int ret;
 
-	/* check if the entries in the sg_table are contiguous */
+	/* The OVL/RDMA of MT6755 only have a single base-address register.
+	 * Without an IOMMU a panfrost shmem buffer is a set of unrelated
+	 * physical pages, so it can never be scanned out directly.  Instead
+	 * of failing the import, bounce it into a CMA-backed contiguous GEM
+	 * object.  The copy is made at import time, when the producer has
+	 * finished rendering the buffer. */
 	if (drm_prime_get_contiguous_size(sg) < attach->dmabuf->size) {
-		DRM_ERROR("sg_table is not contiguous");
-		return ERR_PTR(-EINVAL);
+		mtk_gem = mtk_drm_gem_create(dev, attach->dmabuf->size, true);
+		if (IS_ERR(mtk_gem))
+			return ERR_CAST(mtk_gem);
+
+		ret = dma_buf_begin_cpu_access(attach->dmabuf, DMA_FROM_DEVICE);
+		if (ret)
+			goto err_free;
+
+		ret = dma_buf_vmap(attach->dmabuf, &map);
+		if (ret) {
+			dma_buf_end_cpu_access(attach->dmabuf, DMA_FROM_DEVICE);
+			goto err_free;
+		}
+
+		memcpy(mtk_gem->kvaddr, map.vaddr, attach->dmabuf->size);
+
+		dma_buf_vunmap(attach->dmabuf, &map);
+		dma_buf_end_cpu_access(attach->dmabuf, DMA_FROM_DEVICE);
+		dma_sync_single_for_device(priv->dma_dev, mtk_gem->dma_addr,
+					   mtk_gem->base.size, DMA_TO_DEVICE);
+
+		/* Keep the imported sg attached: drm_prime_gem_destroy() needs
+		 * it to detach/unmap the dma_buf when this GEM object dies. */
+		mtk_gem->sg = sg;
+		return &mtk_gem->base;
 	}
 
 	mtk_gem = mtk_drm_gem_init(dev, attach->dmabuf->size);
@@ -221,6 +253,10 @@ struct drm_gem_object *mtk_gem_prime_import_sg_table(struct drm_device *dev,
 	mtk_gem->sg = sg;
 
 	return &mtk_gem->base;
+
+err_free:
+	mtk_drm_gem_free_object(&mtk_gem->base);
+	return ERR_PTR(ret);
 }
 
 int mtk_drm_gem_prime_vmap(struct drm_gem_object *obj, struct iosys_map *map)

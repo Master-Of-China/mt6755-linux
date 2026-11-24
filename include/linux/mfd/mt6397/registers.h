@@ -351,4 +351,18 @@
 #define MT6397_NCP_CLKDIV_CON0		0x0744
 #define MT6397_NCP_CLKDIV_CON1		0x0746
 
+/* MT6351: four 16-bit interrupt banks.  INT_CON registers are spaced by
+ * 6 bytes (CON, SET, CLR), status registers by 2 bytes.  RTC is bit 9 of
+ * INT_STATUS0, not MT6397_IRQ_RTC (20). */
+#define MT6351_INT_CON0			0x02C2
+#define MT6351_INT_CON1			0x02C8
+#define MT6351_INT_CON2			0x02CE
+#define MT6351_INT_CON3			0x02D4
+#define MT6351_INT_STATUS0		0x02E0
+#define MT6351_INT_STATUS1		0x02E2
+#define MT6351_INT_STATUS2		0x02E4
+#define MT6351_INT_STATUS3		0x02E6
+#define MT6351_IRQ_NR			64
+#define MT6351_IRQ_RTC			9
+
 #endif /* __MFD_MT6397_REGISTERS_H__ */

@@ -758,7 +758,11 @@ static const struct mtk_pin_desc mtk_pins_mt6755[] = {
 		MTK_FUNCTION(0, "GPIO149")
 	),
 	MTK_PIN(150, "GPIO150",
-		MTK_EINT_FUNCTION(0, 150),
+		/* EINT150 is a dedicated (GPIO-less) EINT on MT6755: the PMIC
+		 * INT line is wired there.  Do not claim it for GPIO150, or
+		 * the EINT core would try to lock a GPIO as IRQ and fail when
+		 * LK left that pin configured as an output. */
+		MTK_EINT_FUNCTION(0, -1),
 		DRV_GRP3,
 		MTK_FUNCTION(0, "GPIO150")
 	),

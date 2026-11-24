@@ -17,6 +17,12 @@
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/registers.h>
 
+/* MT6351 has four interrupt banks, the other supported chips have two. */
+static int mt6397_irq_banks(struct mt6397_chip *chip)
+{
+	return chip->chip_id == MT6351_CHIP_ID ? 4 : 2;
+}
+
 static void mt6397_irq_lock(struct irq_data *data)
 {
 	struct mt6397_chip *mt6397 = irq_data_get_irq_chip_data(data);
@@ -27,11 +33,11 @@ static void mt6397_irq_lock(struct irq_data *data)
 static void mt6397_irq_sync_unlock(struct irq_data *data)
 {
 	struct mt6397_chip *mt6397 = irq_data_get_irq_chip_data(data);
+	int i, banks = mt6397_irq_banks(mt6397);
 
-	regmap_write(mt6397->regmap, mt6397->int_con[0],
-		     mt6397->irq_masks_cur[0]);
-	regmap_write(mt6397->regmap, mt6397->int_con[1],
-		     mt6397->irq_masks_cur[1]);
+	for (i = 0; i < banks; i++)
+		regmap_write(mt6397->regmap, mt6397->int_con[i],
+			     mt6397->irq_masks_cur[i]);
 
 	mutex_unlock(&mt6397->irqlock);
 }
@@ -103,9 +109,10 @@ static void mt6397_irq_handle_reg(struct mt6397_chip *mt6397, int reg,
 static irqreturn_t mt6397_irq_thread(int irq, void *data)
 {
 	struct mt6397_chip *mt6397 = data;
+	int i, banks = mt6397_irq_banks(mt6397);
 
-	mt6397_irq_handle_reg(mt6397, mt6397->int_status[0], 0);
-	mt6397_irq_handle_reg(mt6397, mt6397->int_status[1], 16);
+	for (i = 0; i < banks; i++)
+		mt6397_irq_handle_reg(mt6397, mt6397->int_status[i], i * 16);
 
 	return IRQ_HANDLED;
 }
@@ -132,21 +139,20 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
 {
 	struct mt6397_chip *chip =
 		container_of(notifier, struct mt6397_chip, pm_nb);
+	int i, banks = mt6397_irq_banks(chip);
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
-		regmap_write(chip->regmap,
-			     chip->int_con[0], chip->wake_mask[0]);
-		regmap_write(chip->regmap,
-			     chip->int_con[1], chip->wake_mask[1]);
+		for (i = 0; i < banks; i++)
+			regmap_write(chip->regmap,
+				     chip->int_con[i], chip->wake_mask[i]);
 		enable_irq_wake(chip->irq);
 		break;
 
 	case PM_POST_SUSPEND:
-		regmap_write(chip->regmap,
-			     chip->int_con[0], chip->irq_masks_cur[0]);
-		regmap_write(chip->regmap,
-			     chip->int_con[1], chip->irq_masks_cur[1]);
+		for (i = 0; i < banks; i++)
+			regmap_write(chip->regmap, chip->int_con[i],
+				     chip->irq_masks_cur[i]);
 		disable_irq_wake(chip->irq);
 		break;
 
@@ -159,7 +165,7 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
 
 int mt6397_irq_init(struct mt6397_chip *chip)
 {
-	int ret;
+	int ret, i, banks, nr_irqs = MT6397_IRQ_NR;
 
 	mutex_init(&chip->irqlock);
 
@@ -183,19 +189,35 @@ int mt6397_irq_init(struct mt6397_chip *chip)
 		chip->int_status[0] = MT6397_INT_STATUS0;
 		chip->int_status[1] = MT6397_INT_STATUS1;
 		break;
+	case MT6351_CHIP_ID:
+		chip->int_con[0] = MT6351_INT_CON0;
+		chip->int_con[1] = MT6351_INT_CON1;
+		chip->int_con[2] = MT6351_INT_CON2;
+		chip->int_con[3] = MT6351_INT_CON3;
+		chip->int_status[0] = MT6351_INT_STATUS0;
+		chip->int_status[1] = MT6351_INT_STATUS1;
+		chip->int_status[2] = MT6351_INT_STATUS2;
+		chip->int_status[3] = MT6351_INT_STATUS3;
+		nr_irqs = MT6351_IRQ_NR;
+		break;
 
 	default:
 		dev_err(chip->dev, "unsupported chip: 0x%x\n", chip->chip_id);
 		return -ENODEV;
 	}
 
-	/* Mask all interrupt sources */
-	regmap_write(chip->regmap, chip->int_con[0], 0x0);
-	regmap_write(chip->regmap, chip->int_con[1], 0x0);
+	/* LK/Android leave some sources enabled and may leave pending IRQs.
+	 * Mask everything and clear all pending status before registering a
+	 * handler, otherwise the shared EINT fires immediately in a storm. */
+	banks = mt6397_irq_banks(chip);
+	for (i = 0; i < banks; i++) {
+		regmap_write(chip->regmap, chip->int_con[i], 0x0);
+		regmap_write(chip->regmap, chip->int_status[i], 0xffff);
+	}
 
 	chip->pm_nb.notifier_call = mt6397_irq_pm_notifier;
 	chip->irq_domain = irq_domain_add_linear(chip->dev->of_node,
-						 MT6397_IRQ_NR,
+						 nr_irqs,
 						 &mt6397_irq_domain_ops,
 						 chip);
 	if (!chip->irq_domain) {
