@@ -11,6 +11,13 @@
 
 
 / {
+	/* Константные заглушки для CONSYS: реальные гейты уже открыты LK. */
+	conn_clk: clock-conn {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
 	disp_pwm_clk: clock-disp-pwm {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -174,7 +181,7 @@
 			alignment = <0x00 0x10000>;
 			alloc-ranges = <0x00 0x40000000 0x00 0x60000000>;
 		};
-		consys {
+		consys_mem: consys {
 			no-map;
 			size = <0x00 0x100000>;
 			alignment = <0x00 0x200000>;
@@ -438,6 +445,51 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";
+	};
+};
+
+/* CONSYS (Wi-Fi/BT/GPS/FM): адреса и IRQ сняты со стокового DTB M5 Note.
+ * Узлы пока лежат в board DTS: их используют только out-of-tree модули
+ * mt6750-connsys, и только на этой плате есть consys_reserved_memory. */
+/ {
+	btif@1100c000 {
+		compatible = "mediatek,btif";
+		reg = <0x0 0x1100c000 0x0 0x1000>;
+		interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&conn_clk>, <&conn_clk>;
+		clock-names = "btifc", "apdmac";
+	};
+
+	btif_tx@11000780 {
+		compatible = "mediatek,btif_tx";
+		reg = <0x0 0x11000780 0x0 0x80>;
+		interrupts = <GIC_SPI 111 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	btif_rx@11000800 {
+		compatible = "mediatek,btif_rx";
+		reg = <0x0 0x11000800 0x0 0x80>;
+		interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	consys@18070000 {
+		compatible = "mediatek,mt6755-consys";
+		/* CONN MCU, TOPRGU, TOPCKGEN/INFRACFG_AO, SPM */
+		reg = <0x0 0x18070000 0x0 0x200>,
+		      <0x0 0x10007000 0x0 0x100>,
+		      <0x0 0x10000000 0x0 0x2000>,
+		      <0x0 0x10006000 0x0 0x1000>;
+		interrupts = <GIC_SPI 237 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 239 IRQ_TYPE_LEVEL_LOW>;
+		memory-region = <&consys_mem>;
+	};
+
+	wifi@180f0000 {
+		compatible = "mediatek,wifi";
+		reg = <0x0 0x180f0000 0x0 0x5c>;
+		interrupts = <GIC_SPI 238 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&conn_clk>;
+		clock-names = "wifi-dma";
 	};
 };
 
