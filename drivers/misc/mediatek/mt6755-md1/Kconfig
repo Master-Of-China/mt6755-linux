@@ -1,0 +1,30 @@
+config MT6755_MD1_IMAGE
+	tristate "MediaTek MT6755 MD1 image parser"
+	depends on ARCH_MEDIATEK
+	help
+	  Parse md1rom/md1dsp/md1arm7 partition headers from a MediaTek
+	  MT6755 device and expose the result under /sys/kernel/md1_image/.
+	  This driver is read-only: it never powers on the modem and never
+	  writes to nvram/nvdata.
+
+	  If unsure, say N.
+
+config MT6755_MD1_CLDMA
+	tristate "MediaTek MT6755 MD1 CLDMA diagnostics"
+	depends on ARCH_MEDIATEK
+	help
+	  Map the MT6755 MD1 CLDMA register windows from the stock mdcldma
+	  device tree node and expose version/status registers via sysfs.
+	  This is read-only: no GPD rings, DMA or interrupts are enabled yet.
+
+	  If unsure, say N.
+
+config MT6755_MD1_AT
+	tristate "MediaTek MT6755 MD1 CCCI AT device (/dev/md1_at)"
+	depends on MT6755_MD1_CLDMA
+	help
+	  Expose CCCI_UART2_TX/RX (hardware queue 1) as /dev/md1_at so an
+	  AT client can talk to MD1 once the modem is started.  Requires
+	  CONFIG_MT6755_MD1_CLDMA.
+
+	  If unsure, say N.
