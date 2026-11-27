@@ -163,13 +163,13 @@
 			no-map;
 		};
 
-		ccci-md1 {
+		ccci_md1: ccci-md1 {
 			no-map;
 			size = <0x00 0xa100000>;
 			alignment = <0x00 0x2000000>;
 			alloc-ranges = <0x00 0x40000000 0x00 0xc0000000>;
 		};
-		ccci-share {
+		ccci_share: ccci-share {
 			no-map;
 			size = <0x00 0x600000>;
 			alignment = <0x00 0x4000000>;
@@ -187,6 +187,33 @@
 			alignment = <0x00 0x200000>;
 			alloc-ranges = <0x00 0x40000000 0x00 0x60000000>;
 		};
+	};
+
+	/* Потребитель ccci-md1: только загрузка образов в зарезервированную память.
+	 * Питание, клоки и запуск ядра модема здесь ещё не включаются. */
+	md1-loader {
+		compatible = "mediatek,mt6755-md1-loader";
+		memory-region = <&ccci_md1>, <&ccci_share>;
+		status = "okay";
+	};
+
+	/* Стоковый узел CLDMA modem1. Пока только диагностика регистров:
+	 * кольца GPD, прерывания и запуск MD будут включены позже. */
+	mdcldma: mdcldma@10014000 {
+		compatible = "mediatek,mdcldma";
+		reg = <0x0 0x10014000 0x0 0x1e00>,
+		      <0x0 0x10015000 0x0 0x1e00>,
+		      <0x0 0x1021b000 0x0 0x1e00>,
+		      <0x0 0x1021c000 0x0 0x1e00>,
+		      <0x0 0x10209000 0x0 0x1000>,
+		      <0x0 0x1020a000 0x0 0x1000>;
+		interrupts = <GIC_SPI 222 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 139 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 223 IRQ_TYPE_EDGE_FALLING>;
+		mediatek,md_id = <0>;
+		mediatek,cldma_capability = <6>;
+		mediatek,md_smem_size = <0x100000>;
+		status = "okay";
 	};
 
 	/* заглушка: LK сам подставляет реальные диапазоны памяти */
