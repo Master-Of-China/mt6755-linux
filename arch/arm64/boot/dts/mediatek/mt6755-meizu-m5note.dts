@@ -429,6 +429,37 @@
 		/* ti,use-ilim-pin; */  /* Раскомментируй, если используешь ILIM pin */
 	};
 
+	/* ICM-20608D: 6-axis IMU (accel + gyro + temp), WHO_AM_I = 0xae.
+	 * Физически акселерометр M5 Note — именно этот чип: стоковый
+	 * gsensor@68 (reg = <0x69>) не отвечает на шине, зато 0x68 живой.
+	 * Питание рельсы уже включены LK; vdd/vddio в DT не задаём —
+	 * драйвер получит dummy regulator и сам выведет чип из sleep.
+	 * Стоковый DTS не описывает interrupts для IMU. В вендорском коде
+	 * два пути: accel/mpu6515.c явно выключает INT (SetIntEnable(0)) и
+	 * работает через SCP sensor hub, а staging inv_mpu хардкодит
+	 * GPIO17/EINT17 и запрашивает threaded IRQ. В стоковом DTB у
+	 * gyroscope@0 есть pinctrl с GPIO4 (bias-pull-down), но номера IRQ
+	 * нет. Замер на железе: GPIO4 — режим GPIO, GPIO17 — режим 5, оба
+	 * на вход; EINT4/EINT17/EINT31 замаскированы, INT_ENABLE чипа = 0.
+	 * Активного IRQ после загрузки нет. Пока без IRQ: mainline-драйвер
+	 * даёт raw-каналы, но без буфера/триггера. */
+	imu@68 {
+		compatible = "invensense,icm20608d";
+		reg = <0x68>;
+		status = "okay";
+
+		/* Оси подобраны на железе 28.11 (телефон экраном вверх):
+		 *   верхний край (камера) → sensor X уходит в минус,
+		 *   нижний край           → sensor X в плюс;
+		 *   правый край           → sensor Y в минус,
+		 *   левый край            → sensor Y в плюс;
+		 *   плоско                → sensor Z ≈ -1g.
+		 * Итого device X = sensor Y, device Y = sensor X, Z без знака. */
+		mount-matrix = "0", "1", "0",
+			       "1", "0", "0",
+			       "0", "0", "1";
+	};
+
 	};
 
 	/* I2C2 */
