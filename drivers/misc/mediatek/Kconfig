@@ -1,0 +1,14 @@
+config MTK_CONNSYS
+	tristate "MediaTek CONSYS connectivity stack (MT6755)"
+	depends on OF
+	select CFG80211
+	help
+	  Out-of-tree forward port of the MediaTek CONSYS driver family for
+	  MT6755: BTIF transport, WMT/STP control plane, /dev/stpwmt,
+	  /dev/stpbt, /dev/stpgps, /dev/wmtWifi, the gen2 wlan driver and
+	  the MT6625 FM receiver.
+
+	  Say M to build these as modules (mtk_btif_drv, mtk_stp_wmt_soc,
+	  mtk_stp_bt_soc, mtk_stp_gps_soc, mtk_wmt_wifi_soc, wlan_gen2 and
+	  mtk_fm_drv). The platform-specific register bases and the reserved
+	  CONSYS memory come from the board DTS.
