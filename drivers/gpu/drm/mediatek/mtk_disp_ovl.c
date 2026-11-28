@@ -436,7 +436,15 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	if (pending->rotation & DRM_MODE_REFLECT_X) {
 		con |= OVL_CON_HORZ_FLIP;
-		addr += pending->pitch - 1;
+		/* For horizontal flip the address must point at the last visible
+		 * pixel, not past the stride padding. Phoc framebuffers have
+		 * pitch 4352 (1080*4 + 32) while the visible row is 4320 bytes.
+		 * Using pitch here shifts the image and leaves a black strip.
+		 */
+		if (state->base.fb)
+			addr += pending->width * state->base.fb->format->cpp[0] - 1;
+		else
+			addr += pending->pitch - 1;
 	}
 
 	if (ovl->data->supports_afbc)
