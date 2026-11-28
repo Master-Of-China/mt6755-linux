@@ -447,6 +447,17 @@
 		compatible = "invensense,icm20608d";
 		reg = <0x68>;
 		status = "okay";
+
+		/* Оси подобраны на железе 28.11 (телефон экраном вверх):
+		 *   верхний край (камера) → sensor X уходит в минус,
+		 *   нижний край           → sensor X в плюс;
+		 *   правый край           → sensor Y в минус,
+		 *   левый край            → sensor Y в плюс;
+		 *   плоско                → sensor Z ≈ -1g.
+		 * Итого device X = sensor Y, device Y = sensor X, Z без знака. */
+		mount-matrix = "0", "1", "0",
+			       "1", "0", "0",
+			       "0", "0", "1";
 	};
 
 	};
