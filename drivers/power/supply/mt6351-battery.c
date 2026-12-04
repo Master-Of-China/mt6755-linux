@@ -47,12 +47,22 @@
  * Масштаб: UNIT_FGCURRENT=158122 -> uA = counts * 158.122 * (20 / R_FG_мОм).
  * Кросс-чеки 15.11 (мА против bq12/бюджета системы) дали R_FG ≈ 10 мОм. */
 #define MT6351_FGADC_CON0          0x0CA4
+#define MT6351_FGADC_CON1          0x0CA6  /* FG_CAR[34:19], bit15 = sign */
+#define MT6351_FGADC_CON2          0x0CA8  /* FG_CAR[18:03] */
+#define MT6351_FGADC_CON3          0x0CAA  /* FG_CAR[02:00] */
 #define MT6351_FGADC_CON11         0x0CBA
 #define MT6351_FG_LATCHDATA_ST     BIT(10)
 #define MT6351_FG_UNIT_UA_x1000    158122ULL /* 158.122 uA на count, x1000 */
+/* Vendor m681: CAR[30:14], LSB 359.86 uAh, затем /8 (OSR/выравнивание).
+ * С 04.12 SOC интегрируется дельтами этого счётчика (см. mt6351_car_delta_uah). */
+#define MT6351_FG_CAR_LSB_UAH_X1000 359860ULL /* 359.86 uAh */
+#define MT6351_FG_CAR_OSR_DIV       8
 #define MT6351_FG_OCV_REST_UA      5000      /* |I| < 5 мА -> считаем покоем */
 #define MT6351_FG_OCV_REST_POLLS   3         /* покой подряд перед OCV-якорем */
-#define MT6351_FG_FULL_ANCHOR_UA   150000    /* FULL-якорь только при |I| < 150 мА */
+/* FULL-якорь только при настоящей терминации. 150 мА было ошибкой: bq держит
+ * статус Full в CV, а батарея при этом реально разряжается 140-155 мА
+ * (04.12: за 10 мин -24 мА·ч при "Full" и SOC=100%). Терминация даёт |I| < 1 мА. */
+#define MT6351_FG_FULL_ANCHOR_UA   20000
 
 struct mt6351_bat {
     struct device *dev;
@@ -67,6 +77,14 @@ struct mt6351_bat {
     /* кулон-счёт (SOC) */
     s64 charge_uah;     /* расчётный заряд, мкА·ч */
     int fg_ua;          /* последний ток FGADC, мкА (+ = заряд) */
+    /* read-only телеметрия аппаратного CAR (для сверки с интегралом тока) */
+    s32 car_raw;        /* знаковое 17-бит CAR[30:14], как у вендора */
+    s64 car_uah;        /* CAR в мкА·ч по вендорскому масштабу, без SOC-влияния */
+    u32 car_reg1;       /* сырые CON1/CON2/CON3 для отладки */
+    u32 car_reg2;
+    u32 car_reg3;
+    s32 car_prev;       /* CAR на предыдущем опросе (для дельт) */
+    bool car_prev_valid;
     int last_pct;
     int rest_count;     /* подряд идущие "покойные" опросы */
     int full_count;     /* подряд идущие подтверждения терминации */
@@ -83,6 +101,13 @@ MODULE_PARM_DESC(fg_r_mohm, "FGADC sense resistor, mOhm (default 10)");
 static int charge_full_mah = 4000;
 module_param(charge_full_mah, int, 0644);
 MODULE_PARM_DESC(charge_full_mah, "battery full capacity, mAh (default 4000)");
+
+/* Только для read-only телеметрии car_uah; на SOC не влияет.
+ * Vendor m681: 118. Оставляем 100, чтобы сравнить CAR с нашим током без
+ * заранее навязанной калибровки. */
+static int car_tune_value = 100;
+module_param(car_tune_value, int, 0644);
+MODULE_PARM_DESC(car_tune_value, "CAR telemetry tune, percent (vendor m681: 118; default 100)");
 
 /* Таблица разряда литий-ионной батареи (напряжение → процент) */
 struct v2p_entry {
@@ -309,13 +334,103 @@ restore:
     *ua = (int)tmp;
     return 0;
 }
+
+/* Read-only CAR telemetry. Повторяет вендорскую последовательность READ/
+ * SW-clear, но ничего не меняет в SOC. Нужен, чтобы на живом железе
+ * С 04.12 дельты CAR — основной кулон-счёт SOC. */
+static int mt6351_fg_read_car(struct mt6351_bat *bat)
+{
+    unsigned int con0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    unsigned int low;
+    u32 raw;
+    bool neg;
+    s32 car;
+    s64 uah;
+    int i, ret, r;
+
+    ret = regmap_read(bat->regmap, MT6351_FGADC_CON0, &con0);
+    if (ret)
+        return ret;
+    low = con0 & 0x00ff;
+
+    ret = regmap_write(bat->regmap, MT6351_FGADC_CON0, low | 0x0200);
+    if (ret)
+        return ret;
+
+    for (i = 0; i < 20; i++) {
+        regmap_read(bat->regmap, MT6351_FGADC_CON0, &con0);
+        if (con0 & MT6351_FG_LATCHDATA_ST)
+            break;
+        usleep_range(500, 1000);
+    }
+    if (!(con0 & MT6351_FG_LATCHDATA_ST))
+        return -ETIMEDOUT;
+
+    ret = regmap_read(bat->regmap, MT6351_FGADC_CON1, &r1);
+    if (!ret)
+        ret = regmap_read(bat->regmap, MT6351_FGADC_CON2, &r2);
+    if (!ret)
+        ret = regmap_read(bat->regmap, MT6351_FGADC_CON3, &r3);
+
+    /* SW clear + restore, как в mt6351_fg_read_current() */
+    regmap_write(bat->regmap, MT6351_FGADC_CON0, low | 0x0800);
+    for (i = 0; i < 20; i++) {
+        regmap_read(bat->regmap, MT6351_FGADC_CON0, &con0);
+        if (!(con0 & MT6351_FG_LATCHDATA_ST))
+            break;
+        usleep_range(500, 1000);
+    }
+    regmap_write(bat->regmap, MT6351_FGADC_CON0, low);
+    if (ret)
+        return ret;
+
+    /* Vendor m681: CAR[30:14] + отдельный бит знака. */
+    raw = ((r2 >> 11) & 0x1f) | ((r1 & 0x0fff) << 5);
+    neg = !!(r1 & 0x8000);
+    if (raw == 0)
+        car = 0;
+    else if (neg)
+        car = (s32)raw - 0x1ffff;
+    else
+        car = (s32)raw;
+
+    /* uAh = raw * 359.86 / 8 * 20/R_FG * car_tune/100 */
+    r = fg_r_mohm;
+    if (r <= 0)
+        r = 10;
+    uah = div_s64((s64)car * (s64)MT6351_FG_CAR_LSB_UAH_X1000 * 20,
+                  (s64)1000 * MT6351_FG_CAR_OSR_DIV * r);
+    uah = div_s64(uah * car_tune_value, 100);
+
+    bat->car_reg1 = r1;
+    bat->car_reg2 = r2;
+    bat->car_reg3 = r3;
+    bat->car_raw = car;
+    bat->car_uah = uah;
+    return 0;
+}
+
+/* Дельта CAR -> мкА·ч. Тот же масштаб, что car_uah: LSB 359.86 uAh, OSR /8,
+ * автоподстройка 20/R_FG, car_tune. Валидация 04.12: на стабильном токе
+ * CAR дал -144 мА против -141 мА по FG (2%); на пульсирующем idle-токе
+ * FG-латч (раз в 10 с) даёт систематический сдвиг ~1.5x, CAR честный. */
+static s64 mt6351_car_delta_uah(struct mt6351_bat *bat, s32 delta)
+{
+    int r = fg_r_mohm;
+    s64 v;
+
+    if (r <= 0)
+        r = 10;
+    v = div_s64((s64)delta * (s64)MT6351_FG_CAR_LSB_UAH_X1000 * 20,
+                (s64)1000 * MT6351_FG_CAR_OSR_DIV * r);
+    return div_s64(v * car_tune_value, 100);
+}
+
 static void mt6351_bat_poll(struct work_struct *work)
 {
     struct mt6351_bat *bat = container_of(to_delayed_work(work),
                                           struct mt6351_bat, poll_work);
-    ktime_t now = ktime_get();
     int status, ua = 0, ret, pct;
-    s64 dt_ms;
 
     mutex_lock(&bat->lock);
     status = mt6351_bat_status(bat);
@@ -325,18 +440,37 @@ static void mt6351_bat_poll(struct work_struct *work)
     if (!ret)
         bat->fg_ua = ua;
 
-    /* кулон-интегрирование: uA*ms / 3.6e6 = uAh */
-    dt_ms = ktime_ms_delta(now, bat->last_ts);
-    bat->last_ts = now;
-    if (dt_ms > 0 && dt_ms < 60000) {
-        /* ВАЖНО: только div64_s64. do_div() — беззнаковый: на разряде дельта
-         * отрицательная, и do_div превращает её в огромное положительное
-         * число -> charge_uah мгновенно упирается в C_full (100% при
-         * отключении зарядки). Симптом 19.11: CAPACITY 38% -> 100% сразу
-         * после выдёргивания кабеля и держится всё время разряда. */
-        s64 delta_uah = div64_s64((s64)bat->fg_ua * dt_ms, 3600000);
+    /* CAR только для телеметрии; при сбое оставляем прошлое значение */
+    ret = mt6351_fg_read_car(bat);
+    if (ret)
+        dev_dbg(bat->dev, "CAR read failed: %d\n", ret);
 
-        bat->charge_uah += delta_uah;
+    /* Кулон-интегрирование переехало на аппаратный CAR (валидация 04.12:
+     * масштаб и знак подтверждены; на пульсирующем idle-токе интеграл
+     * по FG-латчу раз в 10 с систематически сдвинут ~1.5x, CAR — нет).
+     * Дельта CAR с коррекцией 17-битного wrap; масштаб как у car_uah. */
+    bat->last_ts = ktime_get();
+    if (!ret) {
+        s32 d = bat->car_raw - bat->car_prev;
+
+        if (!bat->car_prev_valid) {
+            /* Первое чтение после probe: счётчик стартует с ~0 на каждой
+             * загрузке, поэтому дельту применяем как заряд с момента
+             * старта. Если вдруг не обнулился (значение велико) —
+             * ребейзимся без дельты, чтобы не впрыснуть мусор. */
+            bat->car_prev_valid = true;
+            if (bat->car_raw > 1000 || bat->car_raw < -1000)
+                d = 0;
+        } else {
+            /* 17-бит signed: wrap 131071 <-> -131072 -> прыжок 262143 */
+            if (d > 0x20000)
+                d -= 0x40000;
+            else if (d < -0x20000)
+                d += 0x40000;
+        }
+        bat->car_prev = bat->car_raw;
+
+        bat->charge_uah += mt6351_car_delta_uah(bat, d);
     }
     if (bat->charge_uah < 0)
         bat->charge_uah = 0;
@@ -509,6 +643,56 @@ static ssize_t charge_uah_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(charge_uah);
 
+/* Read-only CAR telemetry. car_raw — в сырых 17-бит единицах (знак уже
+ * раскодирован), car_uah — вендорский пересчёт для удобства, car_regs —
+ * сырые CON1/CON2/CON3 на случай, если нужно проверить сборку бит. */
+static ssize_t car_raw_show(struct device *dev,
+                            struct device_attribute *attr, char *buf)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    s32 v;
+
+    if (!bat)
+        return -ENODEV;
+    mutex_lock(&bat->lock);
+    v = bat->car_raw;
+    mutex_unlock(&bat->lock);
+    return sprintf(buf, "%d\n", v);
+}
+static DEVICE_ATTR_RO(car_raw);
+
+static ssize_t car_uah_show(struct device *dev,
+                            struct device_attribute *attr, char *buf)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    s64 v;
+
+    if (!bat)
+        return -ENODEV;
+    mutex_lock(&bat->lock);
+    v = bat->car_uah;
+    mutex_unlock(&bat->lock);
+    return sprintf(buf, "%lld\n", v);
+}
+static DEVICE_ATTR_RO(car_uah);
+
+static ssize_t car_regs_show(struct device *dev,
+                             struct device_attribute *attr, char *buf)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    u32 r1, r2, r3;
+
+    if (!bat)
+        return -ENODEV;
+    mutex_lock(&bat->lock);
+    r1 = bat->car_reg1;
+    r2 = bat->car_reg2;
+    r3 = bat->car_reg3;
+    mutex_unlock(&bat->lock);
+    return sprintf(buf, "%04x %04x %04x\n", r1, r2, r3);
+}
+static DEVICE_ATTR_RO(car_regs);
+
 static int mt6351_bat_probe(struct platform_device *pdev)
 {
     struct mt6351_bat *bat;
@@ -568,6 +752,10 @@ static int mt6351_bat_probe(struct platform_device *pdev)
     ret = device_create_file(&pdev->dev, &dev_attr_charge_uah);
     if (ret)
         dev_warn(&pdev->dev, "charge_uah attr failed: %d\n", ret);
+    if (device_create_file(&pdev->dev, &dev_attr_car_raw) ||
+        device_create_file(&pdev->dev, &dev_attr_car_uah) ||
+        device_create_file(&pdev->dev, &dev_attr_car_regs))
+        dev_warn(&pdev->dev, "CAR telemetry attrs failed\n");
 
     dev_info(&pdev->dev, "MT6351 battery (AUXADC) probed\n");
     return 0;
@@ -579,6 +767,9 @@ static int mt6351_bat_remove(struct platform_device *pdev)
 
     cancel_delayed_work_sync(&bat->poll_work);
     device_remove_file(&pdev->dev, &dev_attr_charge_uah);
+    device_remove_file(&pdev->dev, &dev_attr_car_raw);
+    device_remove_file(&pdev->dev, &dev_attr_car_uah);
+    device_remove_file(&pdev->dev, &dev_attr_car_regs);
 
     if (bat->charger)
         power_supply_put(bat->charger);
