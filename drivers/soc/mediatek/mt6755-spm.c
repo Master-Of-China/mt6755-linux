@@ -14,6 +14,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
@@ -40,8 +41,18 @@
 #define PCM_FSM_STA		0x178
 
 #define SPM_REGWR_CFG_KEY	(0xb16 << 16)
+#define PCM_KICK		BIT(0)
+#define IM_KICK			BIT(1)
 #define PCM_CK_EN		BIT(2)
 #define EN_IM_SLEEP_DVS		BIT(3)
+#define MIF_APBEN		BIT(3)
+#define IM_NONRP_EN		BIT(6)
+#define PCM_WDT_EN		BIT(8)
+#define PCM_WDT_WAKE_MODE	BIT(9)
+#define SPM_SRAM_SLEEP_B	BIT(10)
+#define SPM_SRAM_ISOINT_B	BIT(11)
+#define EVENT_LOCK_EN		BIT(12)
+#define SCP_APB_INTERNAL_EN	BIT(14)
 #define PCM_SW_RESET		BIT(15)
 #define PCM_FSM_STA_DEF		0x00048490
 
@@ -79,6 +90,8 @@ struct mt6755_pcm_info {
 	const struct firmware *fw;
 	const u8 *code;
 	size_t code_len;
+	void *code_buf;
+	dma_addr_t code_dma;
 	u16 words;
 	u16 desc_size;
 	u8 sess;
@@ -97,6 +110,10 @@ struct mt6755_spm {
 	unsigned int load_tries;
 	struct mt6755_pcm_info pcm[ARRAY_SIZE(mt6755_pcm_fw)];
 };
+
+static bool allow_pcm;
+module_param(allow_pcm, bool, 0644);
+MODULE_PARM_DESC(allow_pcm, "Allow SPM PCM register writes (reset+fetch); default off");
 
 /* Firmware format: u16 words, words*4 bytes of code, 72-byte pcm_desc
  * (size/sess/replace/addr_2nd/reserved + vec0..vec15), then the version. */
@@ -134,6 +151,114 @@ bad:
 	dev_warn(spm->dev, "%s: unexpected PCM firmware layout (%zu bytes)\n",
 		 p->name, p->fw->size);
 }
+
+static struct mt6755_pcm_info *mt6755_spm_find_pcm(struct mt6755_spm *spm,
+						   const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++)
+		if (!strcmp(spm->pcm[i].name, name))
+			return &spm->pcm[i];
+	return NULL;
+}
+
+/*
+ * Reset the PCM and load the code into the instruction memory (IM).
+ * This does not execute the code: PCM_KICK is never set.
+ */
+static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
+{
+	struct mt6755_pcm_info *p;
+	u32 con0, con1, fsm, r1, ptr, len;
+
+	if (!allow_pcm)
+		return -EPERM;
+
+	p = mt6755_spm_find_pcm(spm, name);
+	if (!p)
+		return -ENOENT;
+	if (!p->fw || !p->code)
+		return -ENODATA;
+
+	regmap_read(spm->spm, PCM_FSM_STA, &fsm);
+	if ((fsm & 0x7fffff) != PCM_FSM_STA_DEF)
+		return -EBUSY;
+	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
+	if (r1 == 1)
+		return -EBUSY;
+
+	if (!p->code_buf) {
+		p->code_buf = dma_alloc_coherent(spm->dev, p->code_len,
+						 &p->code_dma, GFP_KERNEL);
+		if (!p->code_buf)
+			return -ENOMEM;
+		memcpy(p->code_buf, p->code, p->code_len);
+	}
+
+	/* Reset the PCM and leave it with the clock enabled. */
+	regmap_write(spm->spm, PCM_CON0,
+		     SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_SW_RESET);
+	regmap_write(spm->spm, PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN);
+	regmap_read(spm->spm, PCM_FSM_STA, &fsm);
+	if ((fsm & 0x7fffff) != PCM_FSM_STA_DEF) {
+		dev_err(spm->dev, "PCM reset failed: FSM_STA=0x%08x\n", fsm);
+		return -EIO;
+	}
+	regmap_write(spm->spm, PCM_CON0,
+		     SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS);
+
+	regmap_read(spm->spm, PCM_CON1, &con1);
+	con1 &= PCM_WDT_WAKE_MODE | PCM_WDT_EN;
+	con1 |= SPM_REGWR_CFG_KEY | EVENT_LOCK_EN | SPM_SRAM_ISOINT_B |
+		SPM_SRAM_SLEEP_B | IM_NONRP_EN | MIF_APBEN |
+		SCP_APB_INTERNAL_EN;
+	regmap_write(spm->spm, PCM_CON1, con1);
+
+	/* Ask the IM to fetch the code; do not run it. */
+	regmap_write(spm->spm, PCM_IM_PTR, lower_32_bits(p->code_dma));
+	regmap_write(spm->spm, PCM_IM_LEN, p->words - 1);
+	regmap_read(spm->spm, PCM_CON0, &con0);
+	con0 &= ~(IM_KICK | PCM_KICK);
+	regmap_write(spm->spm, PCM_CON0,
+		     con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN | IM_KICK);
+	regmap_write(spm->spm, PCM_CON0,
+		     con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN);
+	usleep_range(1000, 2000);
+
+	regmap_read(spm->spm, PCM_IM_PTR, &ptr);
+	regmap_read(spm->spm, PCM_IM_LEN, &len);
+	regmap_read(spm->spm, PCM_FSM_STA, &fsm);
+	dev_info(spm->dev, "%s: IM loaded ptr=0x%08x len=0x%x fsm=0x%08x\n",
+		 p->name, ptr, len, fsm);
+	return 0;
+}
+
+static ssize_t load_write(struct file *file, const char __user *ubuf,
+			  size_t count, loff_t *ppos)
+{
+	struct mt6755_spm *spm = file->private_data;
+	char name[40];
+	int ret;
+
+	if (!allow_pcm)
+		return -EPERM;
+	if (!count || count >= sizeof(name))
+		return -EINVAL;
+	if (copy_from_user(name, ubuf, count))
+		return -EFAULT;
+	name[count] = '\0';
+	strim(name);
+
+	ret = mt6755_spm_pcm_load(spm, name);
+	return ret ? ret : count;
+}
+
+static const struct file_operations load_fops = {
+	.open = simple_open,
+	.write = load_write,
+	.llseek = no_llseek,
+};
 
 static void mt6755_spm_load_work(struct work_struct *work)
 {
@@ -276,6 +401,7 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	debugfs_create_file("golden", 0444, spm->root, spm, &golden_fops);
 	debugfs_create_file("pcm", 0444, spm->root, spm, &pcm_fops);
 	debugfs_create_file("state", 0444, spm->root, spm, &state_fops);
+	debugfs_create_file("load", 0200, spm->root, spm, &load_fops);
 
 	platform_set_drvdata(pdev, spm);
 	dev_info(&pdev->dev, "read-only SPM scaffolding ready\n");
@@ -289,9 +415,15 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&spm->load_work);
 	debugfs_remove_recursive(spm->root);
-	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++)
-		if (spm->pcm[i].fw)
-			release_firmware(spm->pcm[i].fw);
+	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++) {
+		struct mt6755_pcm_info *p = &spm->pcm[i];
+
+		if (p->code_buf)
+			dma_free_coherent(spm->dev, p->code_len, p->code_buf,
+					  p->code_dma);
+		if (p->fw)
+			release_firmware(p->fw);
+	}
 	if (spm->ddrphy)
 		iounmap(spm->ddrphy);
 	return 0;
