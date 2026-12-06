@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MediaTek MT6755 SPM/PCM scaffolding.
+ * MediaTek MT6755 SPM/PCM support.
  *
- * Read-only foundation for the SPM port:
+ * Step 1 (read-only foundation):
  *  - validate the DRAM/PHY state against the vendor SPM golden settings;
  *  - load and parse the PCM blobs shipped in /vendor/firmware;
  *  - expose the PCM state registers for diagnostics.
  *
- * It never writes an SPM register and never kicks the PCM.  The loader
- * and kick will be added behind an explicit debug switch once the
- * read-only survey and the PMIC/wakeup work are in place.
+ * Step 2 (behind explicit debug switches, all off by default):
+ *  - program the PMIC wrapper command table for the NORMAL/SUSPEND/
+ *    DEEPIDLE phases, reusing the mainline pwrap/MT6351 helpers;
+ *  - port the vendor suspend power-control and wakeup setup;
+ *  - kick the suspend PCM and report the wake status.
+ *
+ * The PCM kick really puts the SoC to sleep.  It stays behind
+ * allow_suspend (default 0) and refuses to run while secondary CPUs are
+ * online unless allow_smp is also set.  See the module parameters.
  */
 
+#include <linux/cpu.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -19,6 +26,7 @@
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -27,6 +35,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <asm/barrier.h>
 #include <asm/unaligned.h>
 
 #define SPM_PWR_STATUS		0x180
@@ -63,9 +72,112 @@
 #define PCM_SW_RESET		BIT(15)
 #define PCM_FSM_STA_DEF		0x00048490
 
+#define PCM_REG12_EXT_DATA	0x144
+#define PCM_REG13_DATA		0x134
+
+#define SPM_CPU_WAKEUP_EVENT	0x0b0
+#define SPM_IRQ_STA		0x158
+#define SPM_WAKEUP_STA		0x15c
+#define SPM_WAKEUP_EXT_STA	0x160
+#define SUBSYS_IDLE_STA		0x170
+#define SPM_MAS_PAUSE_MASK_B	0x408
+#define SPM_MAS_PAUSE2_MASK_B	0x40c
+#define SPM_BSI_D0_SR		0x41c
+#define SPM_BSI_D1_SR		0x420
+#define SPM_BSI_D2_SR		0x424
+#define SPM_SW_FLAG		0x600
+#define SPM_SW_DEBUG		0x604
+#define SPM_SW_RSV_0		0x608
+#define SPM_SW_INT_CLEAR	0x094
+
+#define ISRM_RET_IRQ_AUX	0x0003fe00
+#define ISRM_ALL_EXC_TWAM	ISRM_RET_IRQ_AUX
+#define ISRC_ALL_EXC_TWAM	BIT(3)
+#define PCM_SW_INT_ALL		0x000003ff
+#define PCM_PWRIO_EN_R0		BIT(0)
+#define PCM_PWRIO_EN_R7		BIT(7)
+#define SPM_LOCK_INFRA_DCM	BIT(5)
+
 /* struct pcm_desc fields that follow the code block (size..vec15) */
 #define PCM_DESC_BYTES		72
 #define PCM_VECS		16
+
+/* ---- PMIC wrapper command table (vendor mt_spm_pmic_wrap.c) ---- */
+
+#define PWRAP_DVFS_ADR0		0x10c
+#define PWRAP_DVFS_WDATA0	0x110
+#define PWRAP_DVFS_STRIDE	8
+#define PMIC_WRAP_CMDS		16
+
+#define MT6351_TOP_CON			0x0204
+#define MT6351_BUCK_VCORE_CON5		0x060a
+#define MT6351_BUCK_VSRAM_PROC_CON5	0x06aa
+#define MT6351_LDO_VSRAM_PROC_CON0	0x0a5e
+
+#define MT6351_VSRAM_PROC_EN		BIT(1)
+#define MT6351_SRCLKEN_IN2_EN		BIT(3)
+
+#define PMIC_VAL(uv)		((((uv) - 60000 + 625 - 1) / 625) & 0x7f)
+
+enum mt6755_pmic_phase {
+	PMIC_PHASE_NORMAL,
+	PMIC_PHASE_SUSPEND,
+	PMIC_PHASE_DEEPIDLE,
+	PMIC_PHASE_NR,
+};
+
+enum {
+	IDX_NM_RESERVE1,
+	IDX_NM_RESERVE2,
+	IDX_NM_VCORE_HPM,
+	IDX_NM_VCORE_TRANS2,
+	IDX_NM_VCORE_TRANS1,
+	IDX_NM_VCORE_LPM,
+	NR_IDX_NM,
+};
+
+enum {
+	IDX_SP_VSRAM_PWR_ON,
+	IDX_SP_VSRAM_SHUTDOWN,
+	IDX_SP_VCORE_HPM,
+	IDX_SP_VCORE_TRANS2,
+	IDX_SP_VCORE_TRANS1,
+	IDX_SP_VCORE_LPM,
+	NR_IDX_SP,
+};
+
+enum {
+	IDX_DI_VSRAM_NORMAL,
+	IDX_DI_VSRAM_SLEEP,
+	IDX_DI_VCORE_HPM,
+	IDX_DI_VCORE_TRANS2,
+	IDX_DI_VCORE_TRANS1,
+	IDX_DI_VCORE_LPM,
+	IDX_DI_SRCLKEN_IN2_NORMAL,
+	IDX_DI_SRCLKEN_IN2_SLEEP,
+	NR_IDX_DI,
+};
+
+struct mt6755_pmic_cmd {
+	u16 adr;
+	u16 wdata;
+};
+
+struct mt6755_pmic_wrap {
+	struct mt6755_pmic_cmd cmd[PMIC_PHASE_NR][PMIC_WRAP_CMDS];
+	u16 nr[PMIC_PHASE_NR];
+	enum mt6755_pmic_phase phase;
+};
+
+/* ---- SPM suspend flags (vendor sleep_def.h) ---- */
+
+#define SPM_FLAG_DIS_CPU_PDN		BIT(0)
+#define SPM_FLAG_DIS_INFRA_PDN		BIT(1)
+#define SPM_FLAG_DIS_DDRPHY_PDN		BIT(2)
+#define SPM_FLAG_DIS_VCORE_DVS		BIT(3)
+#define SPM_FLAG_DIS_VCORE_DFS		BIT(4)
+#define SPM_FLAG_DIS_DPD		BIT(5)
+#define SPM_FLAG_DIS_VPROC_VSRAM_DVS	BIT(9)
 
 struct mt6755_ddrphy_golden {
 	u32 off;
@@ -108,19 +220,64 @@ struct mt6755_pcm_info {
 	const char *version;
 };
 
+struct mt6755_wake_status {
+	u32 assert_pc;
+	u32 r12;
+	u32 r12_ext;
+	u32 raw_sta;
+	u32 raw_ext_sta;
+	u32 wake_misc;
+	u32 timer_out;
+	u32 r13;
+	u32 idle_sta;
+	u32 debug_flag;
+	u32 event_reg;
+	u32 isr;
+};
+
 struct mt6755_spm {
 	struct device *dev;
 	struct regmap *spm;
 	void __iomem *ddrphy;
+	void __iomem *pwrap;
+	/* protects the PMIC wrap table and the pwrap DVFS registers */
+	struct mutex wrap_lock;
+	struct mt6755_pmic_wrap wrap;
 	struct dentry *root;
 	struct delayed_work load_work;
 	unsigned int load_tries;
+	unsigned int wake_seq;
+	struct mt6755_wake_status wake;
 	struct mt6755_pcm_info pcm[ARRAY_SIZE(mt6755_pcm_fw)];
 };
 
 static bool allow_pcm;
 module_param(allow_pcm, bool, 0644);
 MODULE_PARM_DESC(allow_pcm, "Allow SPM PCM register writes (reset+fetch); default off");
+
+static bool allow_wrap;
+module_param(allow_wrap, bool, 0644);
+MODULE_PARM_DESC(allow_wrap, "Allow manual PMIC-wrap phase switching; default off");
+
+static bool allow_suspend;
+module_param(allow_suspend, bool, 0644);
+MODULE_PARM_DESC(allow_suspend, "Allow the PCM suspend kick; default off");
+
+static bool allow_smp;
+module_param(allow_smp, bool, 0644);
+MODULE_PARM_DESC(allow_smp, "Allow the PCM kick with secondary CPUs online; default off");
+
+static unsigned int suspend_flags =
+	SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN |
+	SPM_FLAG_DIS_DDRPHY_PDN | SPM_FLAG_DIS_DPD |
+	SPM_FLAG_DIS_VCORE_DVS | SPM_FLAG_DIS_VCORE_DFS |
+	SPM_FLAG_DIS_VPROC_VSRAM_DVS;
+module_param(suspend_flags, uint, 0644);
+MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default: keep CPU/INFRA/DDRPHY and rails on)");
+
+static unsigned int suspend_timer = 2;
+module_param(suspend_timer, uint, 0644);
+MODULE_PARM_DESC(suspend_timer, "PCM timer wake in seconds for the suspend test (default 2)");
 
 /* Firmware format: u16 words, words*4 bytes of code, 72-byte pcm_desc
  * (size/sess/replace/addr_2nd/reserved + vec0..vec15), then the version. */
@@ -203,7 +360,7 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	struct mt6755_pcm_info *p;
 	u32 con0, con1, fsm, r1, ptr, len;
 
-	if (!allow_pcm)
+	if (!allow_pcm && !allow_suspend)
 		return -EPERM;
 
 	p = mt6755_spm_find_pcm(spm, name);
@@ -290,6 +447,211 @@ static const struct file_operations load_fops = {
 	.open = simple_open,
 	.write = load_write,
 	.llseek = no_llseek,
+};
+
+/* ---- step 2: PMIC wrapper command table ---- */
+
+/* Provided by mt6755-pmic-access.c (CONFIG_MTK_PMIC_WRAP). */
+extern int mt6755_pmic_read(u16 adr, u16 *val);
+
+static void mt6755_spm_wrap_table_init(struct mt6755_spm *spm)
+{
+	struct mt6755_pmic_wrap *w = &spm->wrap;
+
+	memset(w, 0, sizeof(*w));
+	w->phase = PMIC_PHASE_NR;
+
+	w->nr[PMIC_PHASE_NORMAL] = NR_IDX_NM;
+	w->cmd[PMIC_PHASE_NORMAL][IDX_NM_VCORE_HPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(100000) };
+	w->cmd[PMIC_PHASE_NORMAL][IDX_NM_VCORE_TRANS2] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(96250) };
+	w->cmd[PMIC_PHASE_NORMAL][IDX_NM_VCORE_TRANS1] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(93125) };
+	w->cmd[PMIC_PHASE_NORMAL][IDX_NM_VCORE_LPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(90000) };
+
+	w->nr[PMIC_PHASE_SUSPEND] = NR_IDX_SP;
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VSRAM_PWR_ON] =
+		(struct mt6755_pmic_cmd){ MT6351_LDO_VSRAM_PROC_CON0,
+					  MT6351_VSRAM_PROC_EN };
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VSRAM_SHUTDOWN] =
+		(struct mt6755_pmic_cmd){ MT6351_LDO_VSRAM_PROC_CON0, 0 };
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VCORE_HPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(100000) };
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VCORE_TRANS2] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(96250) };
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VCORE_TRANS1] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(93125) };
+	w->cmd[PMIC_PHASE_SUSPEND][IDX_SP_VCORE_LPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(90000) };
+
+	w->nr[PMIC_PHASE_DEEPIDLE] = NR_IDX_DI;
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VSRAM_NORMAL] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VSRAM_PROC_CON5,
+					  PMIC_VAL(100000) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VSRAM_SLEEP] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VSRAM_PROC_CON5,
+					  PMIC_VAL(70001) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VCORE_HPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(100000) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VCORE_TRANS2] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(96250) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VCORE_TRANS1] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(93125) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_VCORE_LPM] =
+		(struct mt6755_pmic_cmd){ MT6351_BUCK_VCORE_CON5,
+					  PMIC_VAL(90000) };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_SRCLKEN_IN2_NORMAL] =
+		(struct mt6755_pmic_cmd){ MT6351_TOP_CON,
+					  MT6351_SRCLKEN_IN2_EN };
+	w->cmd[PMIC_PHASE_DEEPIDLE][IDX_DI_SRCLKEN_IN2_SLEEP] =
+		(struct mt6755_pmic_cmd){ MT6351_TOP_CON, 0 };
+}
+
+static void mt6755_spm_wrap_set_cmd(struct mt6755_spm *spm,
+				    enum mt6755_pmic_phase phase, int idx,
+				    u16 wdata)
+{
+	struct mt6755_pmic_wrap *w = &spm->wrap;
+
+	if (idx < 0 || idx >= w->nr[phase])
+		return;
+
+	mutex_lock(&spm->wrap_lock);
+	w->cmd[phase][idx].wdata = wdata;
+	if (w->phase == phase && spm->pwrap)
+		writel(wdata, spm->pwrap + PWRAP_DVFS_WDATA0 +
+			     PWRAP_DVFS_STRIDE * idx);
+	mutex_unlock(&spm->wrap_lock);
+}
+
+static void mt6755_spm_wrap_set_phase(struct mt6755_spm *spm,
+				      enum mt6755_pmic_phase phase)
+{
+	struct mt6755_pmic_wrap *w = &spm->wrap;
+	unsigned int i;
+
+	if (!spm->pwrap) {
+		dev_warn_once(spm->dev, "pwrap not mapped, PMIC wrap off\n");
+		return;
+	}
+
+	mutex_lock(&spm->wrap_lock);
+	for (i = 0; i < w->nr[phase]; i++) {
+		writel(w->cmd[phase][i].adr,
+		       spm->pwrap + PWRAP_DVFS_ADR0 + PWRAP_DVFS_STRIDE * i);
+		writel(w->cmd[phase][i].wdata,
+		       spm->pwrap + PWRAP_DVFS_WDATA0 + PWRAP_DVFS_STRIDE * i);
+	}
+	w->phase = phase;
+	mutex_unlock(&spm->wrap_lock);
+}
+
+/*
+ * Mirror the vendor suspend pre-process: the PCM re-applies the whole
+ * VSRAM LDO control register, so take the current value and only flip
+ * the enable bit for the power-on / shutdown commands.
+ */
+static int mt6755_spm_wrap_suspend_pre(struct mt6755_spm *spm)
+{
+	u16 val;
+	int ret;
+
+	ret = mt6755_pmic_read(MT6351_LDO_VSRAM_PROC_CON0, &val);
+	if (ret) {
+		dev_err(spm->dev, "VSRAM read failed: %d\n", ret);
+		return ret;
+	}
+
+	mt6755_spm_wrap_set_cmd(spm, PMIC_PHASE_SUSPEND,
+				IDX_SP_VSRAM_PWR_ON,
+				val | MT6351_VSRAM_PROC_EN);
+	mt6755_spm_wrap_set_cmd(spm, PMIC_PHASE_SUSPEND,
+				IDX_SP_VSRAM_SHUTDOWN,
+				val & ~MT6351_VSRAM_PROC_EN);
+	mt6755_spm_wrap_set_phase(spm, PMIC_PHASE_SUSPEND);
+	return 0;
+}
+
+static void mt6755_spm_wrap_suspend_post(struct mt6755_spm *spm)
+{
+	mt6755_spm_wrap_set_phase(spm, PMIC_PHASE_NORMAL);
+}
+
+static int wrap_show(struct seq_file *s, void *unused)
+{
+	struct mt6755_spm *spm = s->private;
+	static const char *const names[] = { "normal", "suspend", "deepidle" };
+	struct mt6755_pmic_wrap *w = &spm->wrap;
+	unsigned int p, i;
+
+	seq_printf(s, "pwrap %s, phase %s\n",
+		   spm->pwrap ? "mapped" : "missing",
+		   w->phase < PMIC_PHASE_NR ? names[w->phase] : "invalid");
+	for (p = 0; p < PMIC_PHASE_NR; p++) {
+		seq_printf(s, "[%s] %u commands\n", names[p], w->nr[p]);
+		for (i = 0; i < w->nr[p]; i++)
+			seq_printf(s, "  %2u: adr=0x%04x wdata=0x%04x\n", i,
+				   w->cmd[p][i].adr, w->cmd[p][i].wdata);
+	}
+	return 0;
+}
+
+static ssize_t wrap_write(struct file *file, const char __user *ubuf,
+			  size_t count, loff_t *ppos)
+{
+	struct mt6755_spm *spm = file->private_data;
+	char buf[20];
+	int phase;
+
+	if (!allow_wrap)
+		return -EPERM;
+	if (!spm->pwrap)
+		return -ENODEV;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	strim(buf);
+
+	if (!strcmp(buf, "normal"))
+		phase = PMIC_PHASE_NORMAL;
+	else if (!strcmp(buf, "suspend"))
+		phase = PMIC_PHASE_SUSPEND;
+	else if (!strcmp(buf, "deepidle"))
+		phase = PMIC_PHASE_DEEPIDLE;
+	else
+		return -EINVAL;
+
+	mt6755_spm_wrap_set_phase(spm, phase);
+	dev_info(spm->dev, "PMIC wrap phase -> %s\n", buf);
+	return count;
+}
+
+static int wrap_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, wrap_show, inode->i_private);
+}
+
+static const struct file_operations wrap_fops = {
+	.open = wrap_open,
+	.read = seq_read,
+	.write = wrap_write,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
 static void mt6755_spm_load_work(struct work_struct *work)
@@ -411,7 +773,6 @@ DEFINE_SHOW_ATTRIBUTE(state);
 #define SRCCLKENI_MASK_B	BIT(23)
 #define CC_SRCLKENA_MASK_0	BIT(6)
 #define SPM_TWAM_IRQ_MASK	BIT(2)
-#define ISRM_RET_IRQ_AUX	0x3fe00
 #define WFI_OP_AND		1
 
 /* Wake sources used by the vendor suspend scenario. */
@@ -429,6 +790,19 @@ DEFINE_SHOW_ATTRIBUTE(state);
 #define WAKE_SRC_CCIF1		BIT(18)
 #define WAKE_SRC_MD2_WDT	BIT(23)
 #define WAKE_SRC_MD1_WDT	BIT(25)
+#define WAKE_SRC_CLDMA		BIT(26)
+#define WAKE_SRC_SEJ_WDT_GPT	BIT(27)
+#define WAKE_SRC_ALL_MD32	BIT(28)
+
+#define WAKE_SRC_FOR_SUSPEND	(WAKE_SRC_PCM_TIMER | WAKE_SRC_MD32_WDT | \
+				 WAKE_SRC_KP_IRQ | WAKE_SRC_CONN2AP | \
+				 WAKE_SRC_EINT | WAKE_SRC_CONN_WDT | \
+				 WAKE_SRC_CCIF0 | WAKE_SRC_CCIF1 | \
+				 WAKE_SRC_MD32_SPM_IRQ | WAKE_SRC_USB_CDSC | \
+				 WAKE_SRC_USB_POWERDWN | WAKE_SRC_EINT_SECURE | \
+				 WAKE_SRC_MD1_WDT | WAKE_SRC_MD2_WDT | \
+				 WAKE_SRC_CLDMA | WAKE_SRC_SEJ_WDT_GPT | \
+				 WAKE_SRC_ALL_MD32)
 
 struct mt6755_pwr_ctrl {
 	u32 pcm_flags;
@@ -493,7 +867,7 @@ static void mt6755_spm_write(struct mt6755_spm *spm, u32 off, u32 v)
 	regmap_write(spm->spm, off, v);
 }
 
-static __maybe_unused void
+static void
 mt6755_spm_set_power_control(struct mt6755_spm *spm,
 			     const struct mt6755_pwr_ctrl *c)
 {
@@ -572,7 +946,7 @@ mt6755_spm_set_power_control(struct mt6755_spm *spm,
 	mt6755_spm_write(spm, MP0_CPU0_WFI_EN + 12, !!c->mp0_cpu3_wfi_en);
 }
 
-static __maybe_unused void
+static void
 mt6755_spm_set_wakeup_event(struct mt6755_spm *spm,
 			    const struct mt6755_pwr_ctrl *c)
 {
@@ -591,18 +965,289 @@ mt6755_spm_set_wakeup_event(struct mt6755_spm *spm,
 			  SPM_TWAM_IRQ_MASK) | ISRM_RET_IRQ_AUX);
 }
 
+/*
+ * Vendor suspend_ctrl (m681 mt_spm_sleep.c).  Only the fields that the
+ * two setters above consume are listed; the rest are zero as in the
+ * vendor initializer.
+ */
+static const struct mt6755_pwr_ctrl mt6755_suspend_ctrl = {
+	.wake_src = WAKE_SRC_FOR_SUSPEND,
+	.r0_ctrl_en = 1,
+	.r7_ctrl_en = 1,
+	.infra_dcm_lock = 1,
+	.wfi_op = WFI_OP_AND,
+
+	.mp0top_idle_mask = 0,
+	.mp1top_idle_mask = 0,
+	.mcusys_idle_mask = 0,
+	.md_ddr_dbc_en = 0,
+	.md1_req_mask_b = 1,
+	.md2_req_mask_b = 0,
+	.scp_req_mask_b = 0,
+	.lte_mask_b = 0,
+	.md_apsrc1_sel = 0,
+	.md_apsrc0_sel = 0,
+	.conn_mask_b = 1,
+	.conn_apsrc_sel = 0,
+
+	.ccif0_to_ap_mask_b = 1,
+	.ccif0_to_md_mask_b = 1,
+	.ccif1_to_ap_mask_b = 1,
+	.ccif1_to_md_mask_b = 1,
+	.ccifmd_md1_event_mask_b = 1,
+	.ccifmd_md2_event_mask_b = 1,
+	.vsync_mask_b = 0,
+	.md_srcclkena_0_infra_mask_b = 0,
+	.md_srcclkena_1_infra_mask_b = 0,
+	.conn_srcclkena_infra_mask_b = 0,
+	.md32_srcclkena_infra_mask_b = 0,
+	.srcclkeni_infra_mask_b = 1,
+	.md_apsrcreq_0_infra_mask_b = 1,
+	.md_apsrcreq_1_infra_mask_b = 0,
+	.conn_apsrcreq_infra_mask_b = 1,
+	.md32_apsrcreq_infra_mask_b = 0,
+	.md_ddr_en_0_mask_b = 1,
+	.md_ddr_en_1_mask_b = 0,
+	.md_vrf18_req_0_mask_b = 1,
+	.md_vrf18_req_1_mask_b = 0,
+	.emi_bw_dvfs_req_mask = 1,
+	.md_srcclkena_0_dvfs_req_mask_b = 0,
+	.md_srcclkena_1_dvfs_req_mask_b = 0,
+	.conn_srcclkena_dvfs_req_mask_b = 0,
+
+	.dvfs_halt_mask_b = 0x1f,
+	.vdec_req_mask_b = 0,
+	.gce_req_mask_b = 0,
+	.cpu_md_dvfs_erq_merge_mask_b = 0,
+	.md1_ddr_en_dvfs_halt_mask_b = 0,
+	.md2_ddr_en_dvfs_halt_mask_b = 0,
+	.vsync_dvfs_halt_mask_b = 0,
+	.conn_ddr_en_mask_b = 1,
+	.disp_req_mask_b = 0,
+	.disp1_req_mask_b = 0,
+	.mfg_req_mask_b = 0,
+	.c2k_ps_rccif_wake_mask_b = 1,
+	.c2k_l1_rccif_wake_mask_b = 1,
+	.ps_c2k_rccif_wake_mask_b = 1,
+	.l1_c2k_rccif_wake_mask_b = 1,
+	.sdio_on_dvfs_req_mask_b = 0,
+	.emi_boost_dvfs_req_mask_b = 0,
+	.cpu_md_emi_dvfs_req_prot_dis = 0,
+
+	.spm_apsrc_req = 0,
+	.spm_f26m_req = 0,
+	.spm_lte_req = 0,
+	.spm_infra_req = 0,
+	.spm_vrf18_req = 0,
+	.spm_dvfs_req = 0,
+	.spm_dvfs_force_down = 1,
+	.spm_ddren_req = 0,
+	.cpu_md_dvfs_sop_force_on = 0,
+
+	.srclkenai_mask = 1,
+
+	.mp0_cpu0_wfi_en = 1,
+	.mp0_cpu1_wfi_en = 1,
+	.mp0_cpu2_wfi_en = 1,
+	.mp0_cpu3_wfi_en = 1,
+	.mp1_cpu0_wfi_en = 1,
+	.mp1_cpu1_wfi_en = 1,
+	.mp1_cpu2_wfi_en = 1,
+	.mp1_cpu3_wfi_en = 1,
+};
+
+static void mt6755_spm_get_wake_status(struct mt6755_spm *spm,
+				       struct mt6755_wake_status *w)
+{
+	w->assert_pc = mt6755_spm_read(spm, PCM_REG_DATA_INI);
+	w->r12 = mt6755_spm_read(spm, SPM_SW_RSV_0);
+	w->r12_ext = mt6755_spm_read(spm, PCM_REG12_EXT_DATA);
+	w->raw_sta = mt6755_spm_read(spm, SPM_WAKEUP_STA);
+	w->raw_ext_sta = mt6755_spm_read(spm, SPM_WAKEUP_EXT_STA);
+	w->wake_misc = mt6755_spm_read(spm, SPM_BSI_D0_SR);
+	w->timer_out = mt6755_spm_read(spm, SPM_BSI_D1_SR);
+	w->r13 = mt6755_spm_read(spm, PCM_REG13_DATA);
+	w->idle_sta = mt6755_spm_read(spm, SUBSYS_IDLE_STA);
+	w->debug_flag = mt6755_spm_read(spm, SPM_SW_DEBUG);
+	w->event_reg = mt6755_spm_read(spm, SPM_BSI_D2_SR);
+	w->isr = mt6755_spm_read(spm, SPM_IRQ_STA);
+}
+
+static void mt6755_spm_clean_after_wakeup(struct mt6755_spm *spm)
+{
+	mt6755_spm_write(spm, SPM_CPU_WAKEUP_EVENT, 0);
+	mt6755_spm_write(spm, SPM_WAKEUP_EVENT_MASK, ~0);
+	mt6755_spm_write(spm, SPM_IRQ_MASK,
+			 mt6755_spm_read(spm, SPM_IRQ_MASK) | ISRM_ALL_EXC_TWAM);
+	mt6755_spm_write(spm, SPM_IRQ_STA, ISRC_ALL_EXC_TWAM);
+	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+}
+
+static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
+{
+	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
+	unsigned long flags;
+	u32 con0;
+	int ret;
+
+	if (!allow_suspend)
+		return -EPERM;
+	if (!spm->pwrap)
+		return -ENODEV;
+	if (!allow_smp && num_online_cpus() > 1)
+		return dev_err_probe(spm->dev, -EBUSY,
+				     "refusing to kick with secondary CPUs online (offline them or set allow_smp=1)");
+
+	if (seconds == 0)
+		seconds = 1;
+	if (seconds > 3600)
+		seconds = 3600;
+
+	c.pcm_flags = suspend_flags;
+	c.timer_val = seconds * 32768;
+	c.wake_src = timer_only ? WAKE_SRC_PCM_TIMER : WAKE_SRC_FOR_SUSPEND;
+
+	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
+	if (ret)
+		return ret;
+
+	ret = mt6755_spm_wrap_suspend_pre(spm);
+	if (ret)
+		return ret;
+
+	mt6755_spm_set_power_control(spm, &c);
+	mt6755_spm_set_wakeup_event(spm, &c);
+
+	/* __spm_kick_pcm_to_run(): let the PCM own r0/r7, then kick. */
+	mt6755_spm_write(spm, SPM_MAS_PAUSE_MASK_B, 0xffffffff);
+	mt6755_spm_write(spm, SPM_MAS_PAUSE2_MASK_B, 0xffffffff);
+	mt6755_spm_write(spm, PCM_REG_DATA_INI, 0);
+	mt6755_spm_write(spm, SPM_SW_FLAG, c.pcm_flags);
+	mt6755_spm_write(spm, SPM_SW_RSV_0, 0);
+	mt6755_spm_write(spm, SPM_CLK_CON,
+			 (mt6755_spm_read(spm, SPM_CLK_CON) &
+			  ~SPM_LOCK_INFRA_DCM) |
+			 (c.infra_dcm_lock ? SPM_LOCK_INFRA_DCM : 0));
+	mt6755_spm_write(spm, PCM_PWR_IO_EN,
+			 (c.r0_ctrl_en ? PCM_PWRIO_EN_R0 : 0) |
+			 (c.r7_ctrl_en ? PCM_PWRIO_EN_R7 : 0));
+
+	/*
+	 * The PCM runs while this CPU sits in WFI.  Keep IRQs and preemption
+	 * off so no handler touches PMIC/DRAM before the PCM has returned.
+	 */
+	preempt_disable();
+	local_irq_save(flags);
+	con0 = mt6755_spm_read(spm, PCM_CON0) & ~(IM_KICK | PCM_KICK);
+	mt6755_spm_write(spm, PCM_CON0,
+			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_KICK);
+	mt6755_spm_write(spm, PCM_CON0,
+			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN);
+	dsb(sy);
+	isb();
+	wfi();
+	isb();
+	mt6755_spm_get_wake_status(spm, &spm->wake);
+	mt6755_spm_clean_after_wakeup(spm);
+	local_irq_restore(flags);
+	preempt_enable();
+
+	mt6755_spm_wrap_suspend_post(spm);
+
+	dev_info(spm->dev,
+		 "PCM kick #%u done: r12=0x%08x sta=0x%08x ext=0x%08x timer=0x%08x isr=0x%08x\n",
+		 ++spm->wake_seq, spm->wake.r12, spm->wake.raw_sta,
+		 spm->wake.raw_ext_sta, spm->wake.timer_out, spm->wake.isr);
+	return 0;
+}
+
+static int wake_show(struct seq_file *s, void *unused)
+{
+	struct mt6755_spm *spm = s->private;
+	struct mt6755_wake_status *w = &spm->wake;
+
+	if (!spm->wake_seq) {
+		seq_puts(s, "no kick yet\n");
+		return 0;
+	}
+
+	seq_printf(s, "kick #%u\n", spm->wake_seq);
+	seq_printf(s, "assert_pc=0x%08x r12=0x%08x r12_ext=0x%08x\n",
+		   w->assert_pc, w->r12, w->r12_ext);
+	seq_printf(s, "raw_sta=0x%08x raw_ext_sta=0x%08x\n",
+		   w->raw_sta, w->raw_ext_sta);
+	seq_printf(s, "wake_misc=0x%08x timer_out=0x%08x r13=0x%08x\n",
+		   w->wake_misc, w->timer_out, w->r13);
+	seq_printf(s, "idle_sta=0x%08x debug=0x%08x event=0x%08x isr=0x%08x\n",
+		   w->idle_sta, w->debug_flag, w->event_reg, w->isr);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(wake);
+
+static ssize_t suspend_write(struct file *file, const char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	struct mt6755_spm *spm = file->private_data;
+	char buf[32];
+	char mode[16];
+	unsigned int sec = suspend_timer;
+	bool timer_only;
+	int ret;
+
+	if (!allow_suspend)
+		return -EPERM;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	strim(buf);
+
+	if (sscanf(buf, "%15s %u", mode, &sec) < 1)
+		return -EINVAL;
+	if (!strcmp(mode, "arm")) {
+		/* Load the PCM and program the PMIC table, but do not kick. */
+		ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
+		if (ret)
+			return ret;
+		ret = mt6755_spm_wrap_suspend_pre(spm);
+		if (ret)
+			return ret;
+		mt6755_spm_wrap_suspend_post(spm);
+		dev_info(spm->dev, "PCM suspend arm: load + PMIC wrap round trip ok\n");
+		return count;
+	}
+
+	if (!strcmp(mode, "timer"))
+		timer_only = true;
+	else if (!strcmp(mode, "eint"))
+		timer_only = false;
+	else
+		return -EINVAL;
+
+	ret = mt6755_spm_kick(spm, timer_only, sec);
+	return ret ? ret : count;
+}
+
+static const struct file_operations suspend_fops = {
+	.open = simple_open,
+	.write = suspend_write,
+	.llseek = no_llseek,
+};
+
 static int mt6755_spm_probe(struct platform_device *pdev)
 {
 	struct mt6755_spm *spm;
 	struct device *parent = pdev->dev.parent;
 	struct device_node *np;
 	unsigned int i;
-	int ret;
 
 	spm = devm_kzalloc(&pdev->dev, sizeof(*spm), GFP_KERNEL);
 	if (!spm)
 		return -ENOMEM;
 	spm->dev = &pdev->dev;
+	mutex_init(&spm->wrap_lock);
+	mt6755_spm_wrap_table_init(spm);
 
 	if (!parent || !parent->of_node)
 		return -ENODEV;
@@ -620,6 +1265,14 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	if (!spm->ddrphy)
 		dev_warn(&pdev->dev, "DDRPHY node missing, golden check off\n");
 
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6755-pwrap");
+	if (np) {
+		spm->pwrap = of_iomap(np, 0);
+		of_node_put(np);
+	}
+	if (!spm->pwrap)
+		dev_warn(&pdev->dev, "pwrap node missing, PMIC wrap off\n");
+
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++)
 		spm->pcm[i].name = mt6755_pcm_fw[i];
 
@@ -631,9 +1284,12 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	debugfs_create_file("pcm", 0444, spm->root, spm, &pcm_fops);
 	debugfs_create_file("state", 0444, spm->root, spm, &state_fops);
 	debugfs_create_file("load", 0200, spm->root, spm, &load_fops);
+	debugfs_create_file("wrap", 0644, spm->root, spm, &wrap_fops);
+	debugfs_create_file("wake", 0444, spm->root, spm, &wake_fops);
+	debugfs_create_file("suspend", 0200, spm->root, spm, &suspend_fops);
 
 	platform_set_drvdata(pdev, spm);
-	dev_info(&pdev->dev, "read-only SPM scaffolding ready\n");
+	dev_info(&pdev->dev, "SPM/PCM ready (step 2, suspend gated by allow_suspend)\n");
 	return 0;
 }
 
@@ -655,6 +1311,8 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 	}
 	if (spm->ddrphy)
 		iounmap(spm->ddrphy);
+	if (spm->pwrap)
+		iounmap(spm->pwrap);
 	return 0;
 }
 
@@ -675,4 +1333,4 @@ static struct platform_driver mt6755_spm_driver = {
 module_platform_driver(mt6755_spm_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("MediaTek MT6755 SPM/PCM scaffolding (read-only)");
+MODULE_DESCRIPTION("MediaTek MT6755 SPM/PCM support");

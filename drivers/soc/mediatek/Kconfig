@@ -73,14 +73,16 @@ config MTK_SCPSYS_PM_DOMAINS
 	  tasks in the system.
 
 config MT6755_SPM
-	tristate "MediaTek MT6755 SPM/PCM scaffolding"
+	tristate "MediaTek MT6755 SPM/PCM support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MTK_PMIC_WRAP
 	select REGMAP
 	help
-	  Read-only scaffolding for the MT6755 SPM. It validates the DRAM/PHY
-	  state left by the bootloader against the firmware golden settings
-	  and parses the PCM blobs from /lib/firmware. No SPM register is
-	  written and the PCM is never started.
+	  Support for the MT6755 SPM/PCM. It validates the DRAM/PHY state
+	  left by the bootloader against the firmware golden settings,
+	  parses the PCM blobs from /lib/firmware, programs the PMIC
+	  wrapper command table and can kick the suspend PCM. All SPM
+	  writes are disabled by default and gated by module parameters.
 
 config MTK_MMSYS
 	tristate "MediaTek MMSYS Support"
