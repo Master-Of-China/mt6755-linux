@@ -394,6 +394,203 @@ static int state_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(state);
 
+/* ---- step 2: power control / wakeup port (not wired to the kick yet) ---- */
+
+#define SPM_CLK_CON		0x00c
+#define SPM_AP_STANDBY_CON	0x014
+#define PCM_TIMER_VAL		0x030
+#define SPM_IRQ_MASK		0x0b4
+#define SPM_SRC_REQ		0x0b8
+#define SPM_SRC_MASK		0x0bc
+#define SPM_SRC2_MASK		0x0c0
+#define SPM_WAKEUP_EVENT_MASK	0x0c4
+#define MP0_CPU0_WFI_EN		0x530
+#define MP1_CPU0_WFI_EN		0x540
+
+#define PCM_TIMER_EN		BIT(5)
+#define SRCCLKENI_MASK_B	BIT(23)
+#define CC_SRCLKENA_MASK_0	BIT(6)
+#define SPM_TWAM_IRQ_MASK	BIT(2)
+#define ISRM_RET_IRQ_AUX	0x3fe00
+#define WFI_OP_AND		1
+
+/* Wake sources used by the vendor suspend scenario. */
+#define WAKE_SRC_PCM_TIMER	BIT(0)
+#define WAKE_SRC_MD32_WDT	BIT(1)
+#define WAKE_SRC_KP_IRQ		BIT(2)
+#define WAKE_SRC_CONN2AP	BIT(5)
+#define WAKE_SRC_EINT		BIT(6)
+#define WAKE_SRC_CONN_WDT	BIT(7)
+#define WAKE_SRC_CCIF0		BIT(8)
+#define WAKE_SRC_MD32_SPM_IRQ	BIT(10)
+#define WAKE_SRC_USB_CDSC	BIT(14)
+#define WAKE_SRC_USB_POWERDWN	BIT(15)
+#define WAKE_SRC_EINT_SECURE	BIT(17)
+#define WAKE_SRC_CCIF1		BIT(18)
+#define WAKE_SRC_MD2_WDT	BIT(23)
+#define WAKE_SRC_MD1_WDT	BIT(25)
+
+struct mt6755_pwr_ctrl {
+	u32 pcm_flags;
+	u32 timer_val;
+	u32 wake_src;
+	u8 syspwreq_mask;
+	u8 wfi_op;
+	u8 r0_ctrl_en;
+	u8 r7_ctrl_en;
+	u8 infra_dcm_lock;
+
+	u8 conn_apsrc_sel, conn_mask_b;
+	u8 md_apsrc0_sel, md_apsrc1_sel;
+	u8 lte_mask_b, scp_req_mask_b, md2_req_mask_b, md1_req_mask_b;
+	u8 md_ddr_dbc_en, mcusys_idle_mask, mp1top_idle_mask, mp0top_idle_mask;
+
+	u8 cpu_md_dvfs_sop_force_on, spm_flag_run_common_scenario;
+	u8 spm_flag_dis_vproc_vsram_dvs, spm_flag_keep_csyspwrupack_high;
+	u8 spm_ddren_req, spm_dvfs_force_down, spm_dvfs_req, spm_vrf18_req;
+	u8 spm_infra_req, spm_lte_req, spm_f26m_req, spm_apsrc_req;
+
+	u8 conn_srcclkena_dvfs_req_mask_b;
+	u8 md_srcclkena_0_dvfs_req_mask_b, md_srcclkena_1_dvfs_req_mask_b;
+	u8 emi_bw_dvfs_req_mask;
+	u8 md_vrf18_req_0_mask_b, md_vrf18_req_1_mask_b;
+	u8 md_ddr_en_0_mask_b, md_ddr_en_1_mask_b;
+	u8 md32_apsrcreq_infra_mask_b, conn_apsrcreq_infra_mask_b;
+	u8 md_apsrcreq_0_infra_mask_b, md_apsrcreq_1_infra_mask_b;
+	u8 srcclkeni_infra_mask_b, md32_srcclkena_infra_mask_b;
+	u8 conn_srcclkena_infra_mask_b;
+	u8 md_srcclkena_0_infra_mask_b, md_srcclkena_1_infra_mask_b;
+	u8 vsync_mask_b;
+	u8 ccifmd_md1_event_mask_b, ccifmd_md2_event_mask_b;
+	u8 ccif0_to_ap_mask_b, ccif0_to_md_mask_b;
+	u8 ccif1_to_ap_mask_b, ccif1_to_md_mask_b;
+
+	u8 cpu_md_emi_dvfs_req_prot_dis, emi_boost_dvfs_req_mask_b;
+	u8 sdio_on_dvfs_req_mask_b;
+	u8 c2k_ps_rccif_wake_mask_b, c2k_l1_rccif_wake_mask_b;
+	u8 ps_c2k_rccif_wake_mask_b, l1_c2k_rccif_wake_mask_b;
+	u8 mfg_req_mask_b, disp1_req_mask_b, disp_req_mask_b;
+	u8 conn_ddr_en_mask_b, vsync_dvfs_halt_mask_b;
+	u8 md1_ddr_en_dvfs_halt_mask_b, md2_ddr_en_dvfs_halt_mask_b;
+	u8 cpu_md_dvfs_erq_merge_mask_b, gce_req_mask_b, vdec_req_mask_b;
+	u8 dvfs_halt_mask_b;
+
+	u8 srclkenai_mask;
+	u8 mp0_cpu0_wfi_en, mp0_cpu1_wfi_en, mp0_cpu2_wfi_en, mp0_cpu3_wfi_en;
+	u8 mp1_cpu0_wfi_en, mp1_cpu1_wfi_en, mp1_cpu2_wfi_en, mp1_cpu3_wfi_en;
+};
+
+static u32 mt6755_spm_read(struct mt6755_spm *spm, u32 off)
+{
+	u32 v = 0;
+
+	regmap_read(spm->spm, off, &v);
+	return v;
+}
+
+static void mt6755_spm_write(struct mt6755_spm *spm, u32 off, u32 v)
+{
+	regmap_write(spm->spm, off, v);
+}
+
+static __maybe_unused void
+mt6755_spm_set_power_control(struct mt6755_spm *spm,
+			     const struct mt6755_pwr_ctrl *c)
+{
+	mt6755_spm_write(spm, SPM_AP_STANDBY_CON,
+		(!!c->conn_apsrc_sel << 27) | (!!c->conn_mask_b << 26) |
+		(!!c->md_apsrc0_sel << 25) | (!!c->md_apsrc1_sel << 24) |
+		(mt6755_spm_read(spm, SPM_AP_STANDBY_CON) & SRCCLKENI_MASK_B) |
+		(!!c->lte_mask_b << 22) | (!!c->scp_req_mask_b << 21) |
+		(!!c->md2_req_mask_b << 20) | (!!c->md1_req_mask_b << 19) |
+		(!!c->md_ddr_dbc_en << 18) | (!!c->mcusys_idle_mask << 4) |
+		(!!c->mp1top_idle_mask << 2) | (!!c->mp0top_idle_mask << 1) |
+		(!!c->wfi_op << 0));
+
+	mt6755_spm_write(spm, SPM_SRC_REQ,
+		(!!c->cpu_md_dvfs_sop_force_on << 16) |
+		(!!c->spm_flag_run_common_scenario << 10) |
+		(!!c->spm_flag_dis_vproc_vsram_dvs << 9) |
+		(!!c->spm_flag_keep_csyspwrupack_high << 8) |
+		(!!c->spm_ddren_req << 7) | (!!c->spm_dvfs_force_down << 6) |
+		(!!c->spm_dvfs_req << 5) | (!!c->spm_vrf18_req << 4) |
+		(!!c->spm_infra_req << 3) | (!!c->spm_lte_req << 2) |
+		(!!c->spm_f26m_req << 1) | (!!c->spm_apsrc_req << 0));
+
+	mt6755_spm_write(spm, SPM_SRC_MASK,
+		(!!c->conn_srcclkena_dvfs_req_mask_b << 31) |
+		(!!c->md_srcclkena_1_dvfs_req_mask_b << 30) |
+		(!!c->md_srcclkena_0_dvfs_req_mask_b << 29) |
+		(!!c->emi_bw_dvfs_req_mask << 28) |
+		(!!c->md_vrf18_req_1_mask_b << 24) |
+		(!!c->md_vrf18_req_0_mask_b << 23) |
+		(!!c->md_ddr_en_1_mask_b << 22) |
+		(!!c->md_ddr_en_0_mask_b << 21) |
+		(!!c->md32_apsrcreq_infra_mask_b << 20) |
+		(!!c->conn_apsrcreq_infra_mask_b << 19) |
+		(!!c->md_apsrcreq_1_infra_mask_b << 18) |
+		(!!c->md_apsrcreq_0_infra_mask_b << 17) |
+		(!!c->srcclkeni_infra_mask_b << 16) |
+		(!!c->md32_srcclkena_infra_mask_b << 15) |
+		(!!c->conn_srcclkena_infra_mask_b << 14) |
+		(!!c->md_srcclkena_1_infra_mask_b << 13) |
+		(!!c->md_srcclkena_0_infra_mask_b << 12) |
+		((c->vsync_mask_b & 0x1f) << 7) |
+		(!!c->ccifmd_md2_event_mask_b << 6) |
+		(!!c->ccifmd_md1_event_mask_b << 5) |
+		(!!c->ccif1_to_ap_mask_b << 4) | (!!c->ccif1_to_md_mask_b << 3) |
+		(!!c->ccif0_to_ap_mask_b << 2) | (!!c->ccif0_to_md_mask_b << 1));
+
+	mt6755_spm_write(spm, SPM_SRC2_MASK,
+		(!!c->cpu_md_emi_dvfs_req_prot_dis << 26) |
+		(!!c->emi_boost_dvfs_req_mask_b << 25) |
+		(!!c->sdio_on_dvfs_req_mask_b << 24) |
+		(!!c->l1_c2k_rccif_wake_mask_b << 23) |
+		(!!c->ps_c2k_rccif_wake_mask_b << 22) |
+		(!!c->c2k_l1_rccif_wake_mask_b << 21) |
+		(!!c->c2k_ps_rccif_wake_mask_b << 20) |
+		(!!c->mfg_req_mask_b << 19) | (!!c->disp1_req_mask_b << 18) |
+		(!!c->disp_req_mask_b << 17) | (!!c->conn_ddr_en_mask_b << 16) |
+		((c->vsync_dvfs_halt_mask_b & 0x1f) << 11) |
+		(!!c->md2_ddr_en_dvfs_halt_mask_b << 10) |
+		(!!c->md1_ddr_en_dvfs_halt_mask_b << 9) |
+		(!!c->cpu_md_dvfs_erq_merge_mask_b << 8) |
+		(!!c->gce_req_mask_b << 7) | (!!c->vdec_req_mask_b << 6) |
+		((c->dvfs_halt_mask_b & 0x1f) << 0));
+
+	mt6755_spm_write(spm, SPM_CLK_CON,
+		(mt6755_spm_read(spm, SPM_CLK_CON) & ~CC_SRCLKENA_MASK_0) |
+		(c->srclkenai_mask ? CC_SRCLKENA_MASK_0 : 0));
+
+	mt6755_spm_write(spm, MP1_CPU0_WFI_EN, !!c->mp1_cpu0_wfi_en);
+	mt6755_spm_write(spm, MP1_CPU0_WFI_EN + 4, !!c->mp1_cpu1_wfi_en);
+	mt6755_spm_write(spm, MP1_CPU0_WFI_EN + 8, !!c->mp1_cpu2_wfi_en);
+	mt6755_spm_write(spm, MP1_CPU0_WFI_EN + 12, !!c->mp1_cpu3_wfi_en);
+	mt6755_spm_write(spm, MP0_CPU0_WFI_EN, !!c->mp0_cpu0_wfi_en);
+	mt6755_spm_write(spm, MP0_CPU0_WFI_EN + 4, !!c->mp0_cpu1_wfi_en);
+	mt6755_spm_write(spm, MP0_CPU0_WFI_EN + 8, !!c->mp0_cpu2_wfi_en);
+	mt6755_spm_write(spm, MP0_CPU0_WFI_EN + 12, !!c->mp0_cpu3_wfi_en);
+}
+
+static __maybe_unused void
+mt6755_spm_set_wakeup_event(struct mt6755_spm *spm,
+			    const struct mt6755_pwr_ctrl *c)
+{
+	u32 mask = c->wake_src;
+
+	mt6755_spm_write(spm, PCM_TIMER_VAL, c->timer_val);
+	mt6755_spm_write(spm, PCM_CON1,
+			 mt6755_spm_read(spm, PCM_CON1) |
+			 SPM_REGWR_CFG_KEY | PCM_TIMER_EN);
+
+	if (c->syspwreq_mask)
+		mask &= ~BIT(24);
+	mt6755_spm_write(spm, SPM_WAKEUP_EVENT_MASK, ~mask);
+	mt6755_spm_write(spm, SPM_IRQ_MASK,
+			 (mt6755_spm_read(spm, SPM_IRQ_MASK) &
+			  SPM_TWAM_IRQ_MASK) | ISRM_RET_IRQ_AUX);
+}
+
 static int mt6755_spm_probe(struct platform_device *pdev)
 {
 	struct mt6755_spm *spm;
