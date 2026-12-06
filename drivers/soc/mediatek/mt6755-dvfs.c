@@ -7,11 +7,15 @@
  * cluster runs from that PLL is not safe and was the cause of an earlier
  * hang.
  *
+ * The big cluster exposes 286..1807 MHz using the vendor posdiv table
+ * (allow_posdiv defaults to on).  1027 MHz is deliberately skipped: its
+ * vendor posdiv=2 OPP needs a 2054 MHz VCO, which this PLL rejects.
+ *
  * Voltage scaling (VPROC on the MT6311 extbuck and VSRAM on the MT6351)
- * is implemented but opt-in: volt_scaling defaults to off, so the rail is
- * left at what the bootloader configured. By default posdiv changes are
- * also disabled (allow_posdiv=0), so the big cluster only exposes the
- * 1196..1807 MHz group that uses posdiv=1.
+ * is on by default.  It follows the vendor FY table, but never raises the
+ * rail above the voltage the bootloader left (this board boots 1807 MHz
+ * at 1000 mV even though the FY table says 1150 mV), and never goes below
+ * volt_min_uv (800 mV, the FY minimum for 286/156 MHz).
  *
  * The OPP voltage table is the vendor FY baseline. The bootloader may have
  * applied a chip-specific PTP-OD table (this board boots 1807 MHz at
@@ -130,7 +134,13 @@ static const struct mt6755_opp mt6755_opps[2][8] = {
 		{ 1651000, 1, 1, 2, 1112500 },
 		{ 1495000, 1, 1, 2, 1075000 },
 		{ 1196000, 1, 1, 2, 1000000 },
-		{ 1027000, 2, 1, 2,  968750 },
+		/*
+		 * 1027 MHz is the vendor FY posdiv=2 OPP (VCO 2054 MHz), but
+		 * that VCO is above what this PLL accepts: the FHCTL MON
+		 * updates and CON1 writeback is ignored.  Keep it out of the
+		 * usable table.  posdiv=1 would need a VCO below the PLL
+		 * minimum, so there is no safe way to run 1027 MHz here.
+		 */
 		{  871000, 2, 1, 2,  937500 },
 		{  663000, 2, 1, 2,  900000 },
 		{  286000, 2, 2, 4,  800000 },
@@ -150,21 +160,32 @@ static bool enable = true;
 module_param(enable, bool, 0644);
 MODULE_PARM_DESC(enable, "Arm real PLL writes (default: on)");
 
-static bool allow_posdiv;
+static bool allow_posdiv = true;
 module_param(allow_posdiv, bool, 0644);
-MODULE_PARM_DESC(allow_posdiv, "Allow changing PLL posdiv (crossing 1196/1027 MHz)");
+MODULE_PARM_DESC(allow_posdiv, "Expose the big-cluster posdiv OPPs (871/663/286 MHz)");
 
 static bool use_sema;
 module_param(use_sema, bool, 0644);
 MODULE_PARM_DESC(use_sema, "Use the secure-DVFS HP_EN semaphore (default: off)");
 
-static bool volt_scaling;
+static bool volt_scaling = true;
 module_param(volt_scaling, bool, 0644);
-MODULE_PARM_DESC(volt_scaling, "Scale VPROC/VSRAM with frequency (default: off)");
+MODULE_PARM_DESC(volt_scaling, "Scale VPROC/VSRAM with frequency (default: on)");
 
 static unsigned int volt_min_uv = 800000;
 module_param(volt_min_uv, uint, 0644);
 MODULE_PARM_DESC(volt_min_uv, "Never lower VPROC below this value (uV)");
+
+/*
+ * 0 means "do not exceed the VPROC the bootloader left us with".  The FY
+ * table asks for 1150 mV at 1807 MHz, but this board boots 1807 MHz at
+ * 1000 mV; by default we only scale down, never above a known-good value.
+ */
+static unsigned int volt_max_uv;
+module_param(volt_max_uv, uint, 0644);
+MODULE_PARM_DESC(volt_max_uv, "Never raise VPROC above this value (0 = boot value)");
+
+static unsigned int boot_vproc_uv;
 
 static unsigned int volt_test_uv;
 static int volt_test_set(const char *val, const struct kernel_param *kp);
@@ -193,8 +214,8 @@ MODULE_PARM_DESC(test_freq, "One-shot posdiv test: echo <kHz> to test_cluster");
 
 static unsigned int num_freq(unsigned int cluster)
 {
-	if (cluster == MT6755_DVFS_CLUSTER_L && !allow_posdiv)
-		return 4;
+	if (cluster == MT6755_DVFS_CLUSTER_L)
+		return allow_posdiv ? 7 : 4;
 	return 8;
 }
 
@@ -469,15 +490,21 @@ static unsigned int rail_volt_uv(unsigned int khz_ll, unsigned int khz_l)
  */
 static int rail_set_uv(unsigned int target_uv)
 {
-	unsigned int cur_uv, target_vsram;
+	unsigned int cur_uv, target_vsram, max_uv;
 	int ret;
 
 	ret = vproc_read_uv(&cur_uv);
 	if (ret)
 		return ret;
 
-	target_uv = clamp(target_uv, volt_min_uv,
-			  (unsigned int)MT6311_VPROC_MAX_UV);
+	max_uv = volt_max_uv ? volt_max_uv : boot_vproc_uv;
+	if (!max_uv)
+		max_uv = MT6311_VPROC_MAX_UV;
+	max_uv = min(max_uv, (unsigned int)MT6311_VPROC_MAX_UV);
+	if (max_uv < volt_min_uv)
+		max_uv = volt_min_uv;
+
+	target_uv = clamp(target_uv, volt_min_uv, max_uv);
 	if (target_uv == cur_uv)
 		return 0;
 
@@ -785,13 +812,18 @@ int mt6755_dvfs_init(void)
 		int vret = vproc_read_uv(&vproc_uv);
 		int sret = vsram_read_uv(&vsram_uv);
 
-		if (vret || sret)
-			pr_info("mt6755-dvfs: rail read failed VPROC=%d VSRAM=%d; VPROC is MT6311/extbuck\n",
+		if (vret || sret) {
+			pr_warn("mt6755-dvfs: rail read failed VPROC=%d VSRAM=%d; voltage scaling disabled\n",
 				vret, sret);
-		else
-			pr_info("mt6755-dvfs: VPROC=%u mV VSRAM=%u mV (delta %d mV)\n",
+			volt_scaling = false;
+		} else {
+			boot_vproc_uv = vproc_uv;
+			pr_info("mt6755-dvfs: VPROC=%u mV VSRAM=%u mV (delta %d mV), scaling %s (max %u mV)\n",
 				vproc_uv / 1000, vsram_uv / 1000,
-				(int)(vsram_uv - vproc_uv) / 1000);
+				(int)(vsram_uv - vproc_uv) / 1000,
+				volt_scaling ? "on" : "off",
+				(volt_max_uv ? volt_max_uv : vproc_uv) / 1000);
+		}
 	}
 
 	pr_info("mt6755-dvfs: FHCTL ready (writes %s, posdiv %s, sema %s)\n",
@@ -804,8 +836,8 @@ int mt6755_dvfs_init(void)
 static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 {
 	const struct mt6755_opp *cur, *opp;
-	unsigned int ckdiv_off, dds, old_rail, new_rail, khz_new[2];
-	bool pos_changed = false;
+	unsigned int ckdiv_off, dds, target_rail, actual_rail = 0, khz_new[2];
+	bool pos_changed = false, rail_up = false;
 	int idx, ret;
 
 	if (cluster > MT6755_DVFS_CLUSTER_L || !apmixed_base)
@@ -831,24 +863,25 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 
 	/*
 	 * VPROC/VSRAM are shared by both clusters.  The rail must satisfy
-	 * the higher of the two OPPs, so compute it for the new state before
-	 * touching the PLL.
+	 * the higher of the two OPPs.  Compare the target with the *actual*
+	 * rail (the bootloader may have set a chip-specific PTP-OD value),
+	 * raise before the frequency goes up and lower after it goes down.
 	 */
 	khz_new[0] = current_khz[MT6755_DVFS_CLUSTER_LL];
 	khz_new[1] = current_khz[MT6755_DVFS_CLUSTER_L];
 	khz_new[cluster] = khz;
-	old_rail = rail_volt_uv(current_khz[MT6755_DVFS_CLUSTER_LL],
-				current_khz[MT6755_DVFS_CLUSTER_L]);
-	new_rail = rail_volt_uv(khz_new[MT6755_DVFS_CLUSTER_LL],
-				khz_new[MT6755_DVFS_CLUSTER_L]);
+	target_rail = rail_volt_uv(khz_new[MT6755_DVFS_CLUSTER_LL],
+				   khz_new[MT6755_DVFS_CLUSTER_L]);
 
-	if (volt_scaling && new_rail > old_rail) {
-		ret = rail_set_uv(new_rail);
+	if (volt_scaling && !vproc_read_uv(&actual_rail) &&
+	    target_rail > actual_rail) {
+		ret = rail_set_uv(target_rail);
 		if (ret) {
 			pr_err("mt6755-dvfs: raise rail to %u uV failed: %d\n",
-			       new_rail, ret);
+			       target_rail, ret);
 			return ret;
 		}
+		rail_up = true;
 	}
 
 	ckdiv_off = (cluster == MT6755_DVFS_CLUSTER_LL) ?
@@ -885,8 +918,8 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 		write_mask(infracfg_base + ckdiv_off, GENMASK(4, 0),
 			   clkdiv_sel(cur->clk));
 		set_cci_source(cluster, current_khz[cluster]);
-		if (volt_scaling && new_rail > old_rail)
-			rail_set_uv(old_rail);
+		if (rail_up)
+			rail_set_uv(actual_rail);
 		return -EIO;
 	}
 
@@ -905,11 +938,11 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 
 	current_khz[cluster] = khz;
 
-	if (volt_scaling && new_rail < old_rail) {
-		ret = rail_set_uv(new_rail);
+	if (volt_scaling && actual_rail && target_rail < actual_rail) {
+		ret = rail_set_uv(target_rail);
 		if (ret)
 			pr_err("mt6755-dvfs: lower rail to %u uV failed: %d\n",
-			       new_rail, ret);
+			       target_rail, ret);
 	}
 
 	return 0;
