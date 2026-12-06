@@ -1106,7 +1106,13 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 
 	c.pcm_flags = suspend_flags;
 	c.timer_val = seconds * 32768;
-	c.wake_src = timer_only ? WAKE_SRC_PCM_TIMER : WAKE_SRC_FOR_SUSPEND;
+	/*
+	 * Keep EINT armed even in timer mode: the RTC alarm is the fallback
+	 * if the PCM timer value is wrong.
+	 */
+	c.wake_src = timer_only ?
+		(WAKE_SRC_PCM_TIMER | WAKE_SRC_EINT | WAKE_SRC_EINT_SECURE) :
+		WAKE_SRC_FOR_SUSPEND;
 
 	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
 	if (ret)
