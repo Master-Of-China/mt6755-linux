@@ -29,8 +29,8 @@
 #define SPM_PWR_STATUS		0x180
 #define SPM_PWR_STATUS_2ND	0x184
 
-/* struct pcm_desc fields that follow the code block */
-#define PCM_DESC_BYTES		32
+/* struct pcm_desc fields that follow the code block (size..vec15) */
+#define PCM_DESC_BYTES		72
 
 struct mt6755_ddrphy_golden {
 	u32 off;
