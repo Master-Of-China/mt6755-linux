@@ -31,14 +31,21 @@
 
 #define SPM_PWR_STATUS		0x180
 #define SPM_PWR_STATUS_2ND	0x184
+#define SPM_POWER_ON_VAL0	0x004
+#define SPM_POWER_ON_VAL1	0x008
 
 #define PCM_CON0		0x018
 #define PCM_CON1		0x01c
 #define PCM_IM_PTR		0x020
 #define PCM_IM_LEN		0x024
+#define PCM_REG_DATA_INI	0x028
+#define PCM_PWR_IO_EN		0x02c
 #define PCM_EVENT_VECTOR0	0x040
 #define PCM_REG1_DATA		0x104
 #define PCM_FSM_STA		0x178
+
+#define PCM_RF_SYNC_R0		BIT(16)
+#define PCM_RF_SYNC_R7		BIT(23)
 
 #define SPM_REGWR_CFG_KEY	(0xb16 << 16)
 #define PCM_KICK		BIT(0)
@@ -163,6 +170,30 @@ static struct mt6755_pcm_info *mt6755_spm_find_pcm(struct mt6755_spm *spm,
 	return NULL;
 }
 
+static void mt6755_spm_init_pcm_regs(struct mt6755_spm *spm)
+{
+	u32 v;
+
+	regmap_read(spm->spm, SPM_POWER_ON_VAL0, &v);
+	regmap_write(spm->spm, PCM_REG_DATA_INI, v);
+	regmap_write(spm->spm, PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
+	regmap_write(spm->spm, PCM_PWR_IO_EN, 0);
+
+	regmap_read(spm->spm, SPM_POWER_ON_VAL1, &v);
+	regmap_write(spm->spm, PCM_REG_DATA_INI, v);
+	regmap_write(spm->spm, PCM_PWR_IO_EN, PCM_RF_SYNC_R7);
+	regmap_write(spm->spm, PCM_PWR_IO_EN, 0);
+}
+
+static void mt6755_spm_init_vectors(struct mt6755_spm *spm,
+				    const struct mt6755_pcm_info *p)
+{
+	unsigned int i;
+
+	for (i = 0; i < PCM_VECS; i++)
+		regmap_write(spm->spm, PCM_EVENT_VECTOR0 + 4 * i, p->vec[i]);
+}
+
 /*
  * Reset the PCM and load the code into the instruction memory (IM).
  * This does not execute the code: PCM_KICK is never set.
@@ -181,9 +212,6 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	if (!p->fw || !p->code)
 		return -ENODATA;
 
-	regmap_read(spm->spm, PCM_FSM_STA, &fsm);
-	if ((fsm & 0x7fffff) != PCM_FSM_STA_DEF)
-		return -EBUSY;
 	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
 	if (r1 == 1)
 		return -EBUSY;
@@ -215,6 +243,8 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 		SCP_APB_INTERNAL_EN;
 	regmap_write(spm->spm, PCM_CON1, con1);
 
+	mt6755_spm_init_pcm_regs(spm);
+
 	/* Ask the IM to fetch the code; do not run it. */
 	regmap_write(spm->spm, PCM_IM_PTR, lower_32_bits(p->code_dma));
 	regmap_write(spm->spm, PCM_IM_LEN, p->words - 1);
@@ -225,6 +255,8 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	regmap_write(spm->spm, PCM_CON0,
 		     con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN);
 	usleep_range(1000, 2000);
+
+	mt6755_spm_init_vectors(spm, p);
 
 	regmap_read(spm->spm, PCM_IM_PTR, &ptr);
 	regmap_read(spm->spm, PCM_IM_LEN, &len);
