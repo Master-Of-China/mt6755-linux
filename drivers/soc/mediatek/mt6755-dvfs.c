@@ -408,13 +408,17 @@ int mt6755_dvfs_init(void)
 		mt6755_opps[MT6755_DVFS_CLUSTER_LL][0].khz;
 	current_khz[MT6755_DVFS_CLUSTER_L] =
 		mt6755_opps[MT6755_DVFS_CLUSTER_L][0].khz;
+	current_khz[MT6755_DVFS_CLUSTER_LL] =
+		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_LL);
+	current_khz[MT6755_DVFS_CLUSTER_L] =
+		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_L);
 	pr_info("mt6755-dvfs: boot readback CPU0=%u kHz CPU4=%u kHz\n",
-		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_LL),
-		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_L));
+		current_khz[MT6755_DVFS_CLUSTER_LL],
+		current_khz[MT6755_DVFS_CLUSTER_L]);
 
 	if (mt6755_pmic_read(MT6351_BUCK_VSRAM_PROC_CON5, &val) == 0)
 		pr_info("mt6755-dvfs: VSRAM raw=0x%x (%u mV); VPROC is MT6311/extbuck\n",
-			val, ((val & MT6351_VSRAM_VOSEL_MASK) * 625 + 60000) / 1000);
+			val, ((val & MT6351_VSRAM_VOSEL_MASK) * 625 + 60000) / 100);
 	else
 		pr_info("mt6755-dvfs: VSRAM read failed; VPROC is MT6311/extbuck\n");
 
