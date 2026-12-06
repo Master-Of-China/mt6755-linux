@@ -36,6 +36,15 @@
 				};
 			};
 		};
+
+		spm_pcm: spm {
+			compatible = "mediatek,mt6755-spm";
+		};
+	};
+
+	ddrphy: ddrphy@1000f000 {
+		compatible = "mediatek,mt6755-ddrphy";
+		reg = <0 0x1000f000 0 0x1000>;
 	};
 };
 

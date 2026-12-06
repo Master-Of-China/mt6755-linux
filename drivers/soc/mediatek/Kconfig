@@ -72,6 +72,16 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+config MT6755_SPM
+	tristate "MediaTek MT6755 SPM/PCM scaffolding"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select REGMAP
+	help
+	  Read-only scaffolding for the MT6755 SPM. It validates the DRAM/PHY
+	  state left by the bootloader against the firmware golden settings
+	  and parses the PCM blobs from /lib/firmware. No SPM register is
+	  written and the PCM is never started.
+
 config MTK_MMSYS
 	tristate "MediaTek MMSYS Support"
 	default ARCH_MEDIATEK
