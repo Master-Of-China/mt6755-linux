@@ -8,6 +8,7 @@
 int mt6755_dvfs_init(void);
 int mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz);
 unsigned int mt6755_dvfs_get_freq(unsigned int cluster);
+unsigned int mt6755_dvfs_read_freq(unsigned int cluster);
 unsigned int mt6755_dvfs_min_freq(unsigned int cluster);
 unsigned int mt6755_dvfs_max_freq(unsigned int cluster);
 unsigned int mt6755_dvfs_freq(unsigned int cluster, unsigned int index);

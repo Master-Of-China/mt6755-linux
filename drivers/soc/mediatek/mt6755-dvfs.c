@@ -68,6 +68,12 @@
 
 #define CSPM_AP_SEMA_PHYS	0x10227428
 
+#define MT6351_BUCK_VSRAM_PROC_CON5	0x06aa
+#define MT6351_VSRAM_VOSEL_MASK		0x7f
+
+/* Provided by drivers/soc/mediatek/mt6755-pmic-access.c. */
+extern int mt6755_pmic_read(u16 adr, u16 *val);
+
 #define FH_SFSTRX_EN		BIT(2)	/* DVFS mode */
 #define FH_FHCTLX_EN		BIT(0)	/* hopping control */
 #define MASK21B			0x1fffff
@@ -143,6 +149,28 @@ static unsigned int dds_calc(unsigned int khz)
 			((khz - PLL_DIV4_FREQ) * 4 / PLL_FREQ_STEP) * 0x2000;
 	return DDS_DIV8_FREQ +
 		((khz - PLL_DIV8_FREQ) * 8 / PLL_FREQ_STEP) * 0x2000;
+}
+
+unsigned int mt6755_dvfs_read_freq(unsigned int cluster)
+{
+	unsigned int pll_off, dds, i;
+
+	if (cluster > MT6755_DVFS_CLUSTER_L || !apmixed_base)
+		return 0;
+
+	pll_off = (cluster == MT6755_DVFS_CLUSTER_L) ?
+		ARMCA15PLL_CON1 : ARMCA7PLL_CON1;
+	dds = readl(apmixed_base + pll_off) & MASK21B;
+
+	for (i = 0; i < num_freq(cluster); i++) {
+		const struct mt6755_opp *opp = &mt6755_opps[cluster][i];
+		unsigned int want = dds_calc(opp->khz * opp->pos * opp->clk);
+
+		if ((want & MASK21B) == dds)
+			return opp->khz;
+	}
+
+	return current_khz[cluster];
 }
 
 static unsigned int clkdiv_sel(unsigned int div)
@@ -358,6 +386,8 @@ static void set_cci_source(unsigned int cluster, unsigned int khz)
 
 int mt6755_dvfs_init(void)
 {
+	u16 val;
+
 	if (apmixed_base)
 		return 0;
 
@@ -373,11 +403,20 @@ int mt6755_dvfs_init(void)
 
 	fhctl_init();
 
-	/* Assume the bootloader left the CPUs at the top of their table. */
+	/* Fall back to the top OPP if the readback cannot be matched. */
 	current_khz[MT6755_DVFS_CLUSTER_LL] =
 		mt6755_opps[MT6755_DVFS_CLUSTER_LL][0].khz;
 	current_khz[MT6755_DVFS_CLUSTER_L] =
 		mt6755_opps[MT6755_DVFS_CLUSTER_L][0].khz;
+	pr_info("mt6755-dvfs: boot readback CPU0=%u kHz CPU4=%u kHz\n",
+		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_LL),
+		mt6755_dvfs_read_freq(MT6755_DVFS_CLUSTER_L));
+
+	if (mt6755_pmic_read(MT6351_BUCK_VSRAM_PROC_CON5, &val) == 0)
+		pr_info("mt6755-dvfs: VSRAM raw=0x%x (%u mV); VPROC is MT6311/extbuck\n",
+			val, ((val & MT6351_VSRAM_VOSEL_MASK) * 625 + 60000) / 1000);
+	else
+		pr_info("mt6755-dvfs: VSRAM read failed; VPROC is MT6311/extbuck\n");
 
 	pr_info("mt6755-dvfs: FHCTL ready (writes %s, posdiv %s, sema %s)\n",
 		enable ? "ARMED" : "disabled",
@@ -390,6 +429,7 @@ int mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 {
 	const struct mt6755_opp *cur, *opp;
 	unsigned int ckdiv_off, dds;
+	bool pos_changed = false;
 	int idx;
 
 	if (cluster > MT6755_DVFS_CLUSTER_L || !apmixed_base)
@@ -424,12 +464,23 @@ int mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 		write_mask(infracfg_base + CKDIV1_BUS, GENMASK(4, 0),
 			   cci_div_sel(opp->cci));
 
-	if (opp->pos != cur->pos && opp->pos > cur->pos)
+	if (opp->pos != cur->pos && opp->pos > cur->pos) {
 		set_posdiv(cluster, opp->pos);
+		pos_changed = true;
+	}
 
 	dds = dds_calc(opp->khz * opp->pos * opp->clk) & ~GENMASK(26, 24);
-	if (fhctl_set_dds(cluster, dds))
+	if (fhctl_set_dds(cluster, dds)) {
+		/* Put dividers, CCI and posdiv back if FHCTL failed. */
+		if (pos_changed)
+			set_posdiv(cluster, cur->pos);
+		write_mask(infracfg_base + CKDIV1_BUS, GENMASK(4, 0),
+			   cci_div_sel(cur->cci));
+		write_mask(infracfg_base + ckdiv_off, GENMASK(4, 0),
+			   clkdiv_sel(cur->clk));
+		set_cci_source(cluster, current_khz[cluster]);
 		return -EIO;
+	}
 
 	if (opp->pos != cur->pos && opp->pos < cur->pos)
 		set_posdiv(cluster, opp->pos);
@@ -452,6 +503,7 @@ unsigned int mt6755_dvfs_get_freq(unsigned int cluster)
 {
 	if (cluster > MT6755_DVFS_CLUSTER_L)
 		return 0;
+	current_khz[cluster] = mt6755_dvfs_read_freq(cluster);
 	return current_khz[cluster];
 }
 
