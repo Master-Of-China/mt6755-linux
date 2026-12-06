@@ -184,6 +184,7 @@ struct mt6755_pmic_wrap {
 #define SPM_FLAG_DIS_VCORE_DVS		BIT(3)
 #define SPM_FLAG_DIS_VCORE_DFS		BIT(4)
 #define SPM_FLAG_DIS_DPD		BIT(5)
+#define SPM_FLAG_DIS_MD_INFRA_PDN	BIT(7)
 #define SPM_FLAG_DIS_VPROC_VSRAM_DVS	BIT(9)
 
 struct mt6755_ddrphy_golden {
@@ -282,10 +283,11 @@ MODULE_PARM_DESC(allow_smp, "Allow the PCM kick with secondary CPUs online; defa
 static unsigned int suspend_flags =
 	SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN |
 	SPM_FLAG_DIS_DDRPHY_PDN | SPM_FLAG_DIS_DPD |
+	SPM_FLAG_DIS_MD_INFRA_PDN |
 	SPM_FLAG_DIS_VCORE_DVS | SPM_FLAG_DIS_VCORE_DFS |
 	SPM_FLAG_DIS_VPROC_VSRAM_DVS;
 module_param(suspend_flags, uint, 0644);
-MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default: keep CPU/INFRA/DDRPHY and rails on)");
+MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default: keep CPU/INFRA/DDRPHY/MD and rails on)");
 
 static unsigned int suspend_timer = 2;
 module_param(suspend_timer, uint, 0644);
