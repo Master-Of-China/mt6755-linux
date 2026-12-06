@@ -531,8 +531,8 @@ static int rail_set_uv(unsigned int target_uv)
 			return ret;
 	}
 
-	pr_info("mt6755-dvfs: rail VPROC %u -> %u mV, VSRAM %u mV\n",
-		cur_uv / 1000, target_uv / 1000, target_vsram / 1000);
+	pr_debug("mt6755-dvfs: rail VPROC %u -> %u mV, VSRAM %u mV\n",
+		 cur_uv / 1000, target_uv / 1000, target_vsram / 1000);
 	return 0;
 }
 
