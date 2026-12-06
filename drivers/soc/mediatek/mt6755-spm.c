@@ -93,6 +93,7 @@
 #define ISRM_RET_IRQ_AUX	0x0003fe00
 #define ISRM_ALL_EXC_TWAM	ISRM_RET_IRQ_AUX
 #define ISRC_ALL_EXC_TWAM	BIT(3)
+#define ISRS_SW_INT0		BIT(4)
 #define PCM_SW_INT_ALL		0x000003ff
 #define PCM_PWRIO_EN_R0		BIT(0)
 #define PCM_PWRIO_EN_R7		BIT(7)
@@ -1088,7 +1089,9 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 {
 	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
 	unsigned long flags;
-	u32 con0;
+	u32 con0, pc = 0, r12 = 0;
+	bool done = false;
+	unsigned int i;
 	int ret;
 
 	if (!allow_suspend)
@@ -1125,6 +1128,10 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	mt6755_spm_set_power_control(spm, &c);
 	mt6755_spm_set_wakeup_event(spm, &c);
 
+	/* Make sure a stale SW interrupt cannot look like a PCM return. */
+	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+	mt6755_spm_write(spm, SPM_IRQ_STA, ISRC_ALL_EXC_TWAM | ISRS_SW_INT0);
+
 	/* __spm_kick_pcm_to_run(): let the PCM own r0/r7, then kick. */
 	mt6755_spm_write(spm, SPM_MAS_PAUSE_MASK_B, 0xffffffff);
 	mt6755_spm_write(spm, SPM_MAS_PAUSE2_MASK_B, 0xffffffff);
@@ -1154,10 +1161,32 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	isb();
 	wfi();
 	isb();
+
+	/*
+	 * A pending IRQ can end the WFI before the PCM has finished.  Wait
+	 * for the PCM return marker (assert PC, wake source or SW_INT0)
+	 * instead of resetting a live PCM.  The PCM timer bounds the wait.
+	 */
+	for (i = 0; i < min_t(unsigned int, seconds + 3, 15U) * 1000; i++) {
+		pc = mt6755_spm_read(spm, PCM_REG_DATA_INI);
+		r12 = mt6755_spm_read(spm, SPM_SW_RSV_0);
+		if (pc || r12 ||
+		    (mt6755_spm_read(spm, SPM_IRQ_STA) & ISRS_SW_INT0))
+			break;
+		udelay(1000);
+	}
+	done = pc || r12 || (mt6755_spm_read(spm, SPM_IRQ_STA) & ISRS_SW_INT0);
+
 	mt6755_spm_get_wake_status(spm, &spm->wake);
 	mt6755_spm_clean_after_wakeup(spm);
 	local_irq_restore(flags);
 	preempt_enable();
+
+	if (!done) {
+		dev_err(spm->dev, "PCM did not return within %us\n",
+			min_t(unsigned int, seconds + 3, 15U));
+		return -ETIMEDOUT;
+	}
 
 	mt6755_spm_wrap_suspend_post(spm);
 
