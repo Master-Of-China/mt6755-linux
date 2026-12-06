@@ -154,6 +154,15 @@ config ARM_MEDIATEK_CPUFREQ_HW
 	  The driver implements the cpufreq interface for this HW engine.
 	  Say Y if you want to support CPUFreq HW.
 
+config MT6755_CPUFREQ
+	tristate "MediaTek MT6755 CPUFreq (register-based)"
+	depends on ARCH_MEDIATEK && CPU_FREQ
+	help
+	  Register-based CPU frequency scaling for the MT6755 (Helio P10).
+	  Provides two policies: cpu0-3 (little, up to 1001 MHz) and
+	  cpu4-7 (big, up to 1807 MHz). Voltage is left as configured by
+	  the bootloader; clocks to the lowest OPP when the screen blanks.
+
 config ARM_OMAP2PLUS_CPUFREQ
 	bool "TI OMAP2+"
 	depends on ARCH_OMAP2PLUS
