@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -250,6 +251,7 @@ struct mt6755_spm {
 	/* protects the PMIC wrap table and the pwrap DVFS registers */
 	struct mutex wrap_lock;
 	struct mt6755_pmic_wrap wrap;
+	int irq;
 	struct dentry *root;
 	struct delayed_work load_work;
 	unsigned int load_tries;
@@ -1109,6 +1111,23 @@ static void mt6755_spm_clean_after_wakeup(struct mt6755_spm *spm)
 	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
 }
 
+static irqreturn_t mt6755_spm_irq(int irq, void *data)
+{
+	struct mt6755_spm *spm = data;
+	u32 isr;
+
+	regmap_read(spm->spm, SPM_IRQ_STA, &isr);
+	if (isr) {
+		/* Keep the return IRQs enabled, clear the pending bits. */
+		mt6755_spm_write(spm, SPM_IRQ_MASK,
+				 mt6755_spm_read(spm, SPM_IRQ_MASK) |
+				 ISRM_ALL_EXC_TWAM);
+		mt6755_spm_write(spm, SPM_IRQ_STA, isr);
+	}
+	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+	return IRQ_HANDLED;
+}
+
 static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 {
 	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
@@ -1122,6 +1141,8 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	if (!allow_suspend)
 		return -EPERM;
 	if (!spm->pwrap)
+		return -ENODEV;
+	if (spm->irq <= 0)
 		return -ENODEV;
 	if (!allow_smp && num_online_cpus() > 1)
 		return dev_err_probe(spm->dev, -EBUSY,
@@ -1179,6 +1200,8 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 * The PCM runs while this CPU sits in WFI.  Keep IRQs and preemption
 	 * off so no handler touches PMIC/DRAM before the PCM has returned.
 	 */
+	/* The SPM wake line must be enabled at the GIC or WFI never returns. */
+	enable_irq(spm->irq);
 	preempt_disable();
 	local_irq_save(flags);
 	if (mask_timer) {
@@ -1225,6 +1248,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	}
 	local_irq_restore(flags);
 	preempt_enable();
+	disable_irq(spm->irq);
 
 	if (!done) {
 		dev_err(spm->dev, "PCM did not return within %us\n",
@@ -1321,6 +1345,7 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	struct device *parent = pdev->dev.parent;
 	struct device_node *np;
 	unsigned int i;
+	int ret;
 
 	spm = devm_kzalloc(&pdev->dev, sizeof(*spm), GFP_KERNEL);
 	if (!spm)
@@ -1379,6 +1404,20 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	if (!spm->pcm_mem)
 		dev_warn(&pdev->dev,
 			 "SPM reserved memory missing, falling back to DMA\n");
+
+	spm->irq = platform_get_irq(pdev, 0);
+	if (spm->irq > 0) {
+		ret = devm_request_irq(&pdev->dev, spm->irq, mt6755_spm_irq,
+				       IRQF_NO_AUTOEN, "mt6755-spm", spm);
+		if (ret) {
+			dev_err(&pdev->dev, "SPM IRQ %d request failed: %d\n",
+				spm->irq, ret);
+			spm->irq = 0;
+		}
+	} else {
+		dev_warn(&pdev->dev, "SPM wake IRQ missing, kick disabled\n");
+		spm->irq = 0;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++)
 		spm->pcm[i].name = mt6755_pcm_fw[i];

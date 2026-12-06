@@ -39,6 +39,7 @@
 
 		spm_pcm: spm {
 			compatible = "mediatek,mt6755-spm";
+			interrupts = <GIC_SPI 165 IRQ_TYPE_LEVEL_LOW>;
 		};
 	};
 
