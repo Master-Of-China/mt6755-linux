@@ -56,10 +56,23 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		idle-states {
+			entry-method = "psci";
+
+			CPU_SLEEP_0: cpu-sleep-0 {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010000>;
+				entry-latency-us = <50>;
+				exit-latency-us = <500>;
+				min-residency-us = <2000>;
+			};
+		};
+
 		cpu0: cpu@0 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x000>;
 		};
 
@@ -67,6 +80,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x001>;
 		};
 
@@ -74,6 +88,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x002>;
 		};
 
@@ -81,6 +96,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x003>;
 		};
 
@@ -88,6 +104,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x100>;
 		};
 
@@ -95,6 +112,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x101>;
 		};
 
@@ -102,6 +120,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x102>;
 		};
 
@@ -109,6 +128,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			cpu-idle-states = <&CPU_SLEEP_0>;
 			reg = <0x103>;
 		};
 	};
