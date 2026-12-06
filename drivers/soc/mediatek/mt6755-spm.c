@@ -612,7 +612,8 @@ static int wrap_show(struct seq_file *s, void *unused)
 static ssize_t wrap_write(struct file *file, const char __user *ubuf,
 			  size_t count, loff_t *ppos)
 {
-	struct mt6755_spm *spm = file->private_data;
+	struct seq_file *m = file->private_data;
+	struct mt6755_spm *spm = m->private;
 	char buf[20];
 	int phase;
 
