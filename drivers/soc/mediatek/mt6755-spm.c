@@ -36,6 +36,7 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 #include <asm/barrier.h>
+#include <asm/sysreg.h>
 #include <asm/unaligned.h>
 
 #define SPM_PWR_STATUS		0x180
@@ -279,6 +280,10 @@ MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default:
 static unsigned int suspend_timer = 2;
 module_param(suspend_timer, uint, 0644);
 MODULE_PARM_DESC(suspend_timer, "PCM timer wake in seconds for the suspend test (default 2)");
+
+static bool mask_timer = true;
+module_param(mask_timer, bool, 0644);
+MODULE_PARM_DESC(mask_timer, "Mask the arch timer around the PCM WFI (default on)");
 
 /* Firmware format: u16 words, words*4 bytes of code, 72-byte pcm_desc
  * (size/sess/replace/addr_2nd/reserved + vec0..vec15), then the version. */
@@ -1090,6 +1095,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
 	unsigned long flags;
 	u32 con0, pc = 0, r12 = 0;
+	u64 pctl = 0, vctl = 0;
 	bool done = false;
 	unsigned int i;
 	int ret;
@@ -1152,6 +1158,13 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 */
 	preempt_disable();
 	local_irq_save(flags);
+	if (mask_timer) {
+		pctl = read_sysreg(cntp_ctl_el0);
+		vctl = read_sysreg(cntv_ctl_el0);
+		write_sysreg(pctl | 2, cntp_ctl_el0);
+		write_sysreg(vctl | 2, cntv_ctl_el0);
+		isb();
+	}
 	con0 = mt6755_spm_read(spm, PCM_CON0) & ~(IM_KICK | PCM_KICK);
 	mt6755_spm_write(spm, PCM_CON0,
 			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_KICK);
@@ -1179,6 +1192,11 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 
 	mt6755_spm_get_wake_status(spm, &spm->wake);
 	mt6755_spm_clean_after_wakeup(spm);
+	if (mask_timer) {
+		write_sysreg(pctl, cntp_ctl_el0);
+		write_sysreg(vctl, cntv_ctl_el0);
+		isb();
+	}
 	local_irq_restore(flags);
 	preempt_enable();
 
