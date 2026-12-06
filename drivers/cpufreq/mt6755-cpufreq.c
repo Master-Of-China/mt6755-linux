@@ -70,7 +70,7 @@ static int mt6755_cpufreq_verify(struct cpufreq_policy_data *policy)
 
 static struct cpufreq_driver mt6755_cpufreq_driver = {
 	.name		= "mt6755",
-	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK,
+	.flags		= 0,
 	.init		= mt6755_cpufreq_init,
 	.verify		= mt6755_cpufreq_verify,
 	.target_index	= mt6755_cpufreq_target_index,

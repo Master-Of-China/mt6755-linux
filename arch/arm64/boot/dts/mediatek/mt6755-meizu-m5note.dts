@@ -163,6 +163,19 @@
 			no-map;
 		};
 
+		/* Persistent kernel log in the gap between mrdump2 and the
+		 * initrd at 0x45000000.  Backs ramoops; pstore/blk on the
+		 * cache partition remains as a second backend. */
+		ramoops: ramoops@44a00000 {
+			compatible = "ramoops";
+			reg = <0x0 0x44a00000 0x0 0x40000>;
+			record-size = <0x10000>;
+			console-size = <0x10000>;
+			pmsg-size = <0x8000>;
+			max-reason = <5>;
+			no-map;
+		};
+
 		ccci-md1 {
 			no-map;
 			size = <0x00 0xa100000>;
