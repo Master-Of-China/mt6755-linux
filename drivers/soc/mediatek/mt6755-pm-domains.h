@@ -28,6 +28,18 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6755[] = {
             BUS_PROT_UPDATE_TOPAXI(BIT(21)),
         },
     },
+    [MT6755_POWER_DOMAIN_DIS] = {
+        .name = "dis",
+        .sta_mask = BIT(3),
+        .ctl_offs = 0x30c,
+        .pwr_sta_offs = SPM_PWR_STATUS,
+        .pwr_sta2nd_offs = SPM_PWR_STATUS_2ND,
+        .sram_pdn_bits = BIT(8),
+        .sram_pdn_ack_bits = BIT(12),
+        .bp_infracfg = {
+            BUS_PROT_UPDATE_TOPAXI(BIT(1)),
+        },
+    },
 };
 
 static const struct scpsys_soc_data mt6755_scpsys_data = {
