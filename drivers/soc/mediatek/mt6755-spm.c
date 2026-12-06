@@ -53,6 +53,7 @@
 #define PCM_REG_DATA_INI	0x028
 #define PCM_PWR_IO_EN		0x02c
 #define PCM_EVENT_VECTOR0	0x040
+#define PCM_REG0_DATA		0x100
 #define PCM_REG1_DATA		0x104
 #define PCM_FSM_STA		0x178
 
@@ -79,6 +80,8 @@
 #define PCM_REG13_DATA		0x134
 
 #define SPM_CPU_WAKEUP_EVENT	0x0b0
+#define SPM_WAKEUP_EVENT_MASK	0x0c4
+#define PCM_TIMER_EN		BIT(5)
 #define SPM_IRQ_STA		0x158
 #define SPM_WAKEUP_STA		0x15c
 #define SPM_WAKEUP_EXT_STA	0x160
@@ -384,14 +387,46 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 
 	/*
 	 * REG1_DATA == 1 means the firmware was left in its VCORE-DVFS
-	 * return state.  A previous kick leaves it set even though the FSM
-	 * is idle again; only refuse to reset a PCM that is really busy.
+	 * return state (a completed kick leaves it set).  Mirror the vendor
+	 * recovery: wake the PCM, back up r0 into POWER_ON_VAL0, then stop
+	 * r0/r7 and the PCM timer before resetting.  Without the r0 backup
+	 * a second kick re-initialises r0 with a stale value and hangs.
 	 */
 	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
 	if (r1 == 1) {
-		regmap_read(spm->spm, PCM_FSM_STA, &fsm);
-		if ((fsm & 0x7fffff) != PCM_FSM_STA_DEF)
-			return -EBUSY;
+		u32 con1_saved, sta, r0, val0;
+		int retry = 0;
+
+		regmap_read(spm->spm, SPM_WAKEUP_EVENT_MASK, &con1_saved);
+		regmap_write(spm->spm, SPM_WAKEUP_EVENT_MASK,
+			     con1_saved & ~BIT(0));
+		regmap_write(spm->spm, SPM_CPU_WAKEUP_EVENT, 1);
+		do {
+			regmap_read(spm->spm, SPM_IRQ_STA, &sta);
+			if (sta & BIT(3))
+				break;
+			udelay(1);
+		} while (++retry < 2000);
+		regmap_write(spm->spm, SPM_CPU_WAKEUP_EVENT, 0);
+		regmap_write(spm->spm, SPM_WAKEUP_EVENT_MASK, con1_saved);
+
+		regmap_read(spm->spm, PCM_REG0_DATA, &r0);
+		regmap_read(spm->spm, SPM_POWER_ON_VAL0, &val0);
+		if (val0 != r0) {
+			dev_info(spm->dev,
+				 "PCM r0 backup: VAL0 0x%08x -> 0x%08x\n",
+				 val0, r0);
+			regmap_write(spm->spm, SPM_POWER_ON_VAL0, r0);
+		}
+
+		regmap_write(spm->spm, PCM_PWR_IO_EN, 0);
+		regmap_read(spm->spm, PCM_CON1, &con1_saved);
+		regmap_write(spm->spm, PCM_CON1,
+			     SPM_REGWR_CFG_KEY |
+			     (con1_saved & ~PCM_TIMER_EN));
+		if (retry >= 2000)
+			dev_warn(spm->dev,
+				 "PCM did not ack the recovery wakeup\n");
 	}
 
 	if (!p->code_buf) {
@@ -801,11 +836,9 @@ DEFINE_SHOW_ATTRIBUTE(state);
 #define SPM_SRC_REQ		0x0b8
 #define SPM_SRC_MASK		0x0bc
 #define SPM_SRC2_MASK		0x0c0
-#define SPM_WAKEUP_EVENT_MASK	0x0c4
 #define MP0_CPU0_WFI_EN		0x530
 #define MP1_CPU0_WFI_EN		0x540
 
-#define PCM_TIMER_EN		BIT(5)
 #define SRCCLKENI_MASK_B	BIT(23)
 #define CC_SRCLKENA_MASK_0	BIT(6)
 #define SPM_TWAM_IRQ_MASK	BIT(2)
