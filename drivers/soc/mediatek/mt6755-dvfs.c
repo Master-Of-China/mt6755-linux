@@ -7,19 +7,28 @@
  * cluster runs from that PLL is not safe and was the cause of an earlier
  * hang.
  *
- * Voltage is deliberately left at what the bootloader configured. By
- * default posdiv changes are disabled (allow_posdiv=0), so the big
- * cluster only exposes the 1196..1807 MHz group that uses posdiv=1.
+ * Voltage scaling (VPROC on the MT6311 extbuck and VSRAM on the MT6351)
+ * is implemented but opt-in: volt_scaling defaults to off, so the rail is
+ * left at what the bootloader configured. By default posdiv changes are
+ * also disabled (allow_posdiv=0), so the big cluster only exposes the
+ * 1196..1807 MHz group that uses posdiv=1.
+ *
+ * The OPP voltage table is the vendor FY baseline. The bootloader may have
+ * applied a chip-specific PTP-OD table (this board boots 1807 MHz at
+ * 1000 mV), so enabling volt_scaling blindly can raise the rail. Validate
+ * with volt_test_uv before turning it on.
  */
 
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/i2c.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/soc/mediatek/mt6755-dvfs.h>
 
 #define APMIXED_PHYS		0x1000c000
@@ -73,8 +82,23 @@
 #define MT6351_BUCK_VSRAM_PROC_CON5	0x06aa
 #define MT6351_VSRAM_VOSEL_MASK		0x7f
 
+/* MT6311 external buck (VPROC) on i2c_appm, address 0x6b. */
+#define MT6311_I2C_ADDR			0x6b
+#define MT6311_VDVFS11_CON13		0x8e
+#define MT6311_VOSEL_MASK		0x7f
+#define MT6311_VPROC_MIN_UV		600000
+#define MT6311_VPROC_MAX_UV		1150000
+#define MT6311_VPROC_STEP_UV		6250
+
+#define VSRAM_MIN_UV			930000
+#define VSRAM_MAX_UV			1150000
+#define VSRAM_DELTA_UV			100000
+#define VOLT_SETTLE_UP_US		40
+#define VOLT_SETTLE_DOWN_US		80
+
 /* Provided by drivers/soc/mediatek/mt6755-pmic-access.c. */
 extern int mt6755_pmic_read(u16 adr, u16 *val);
+extern int mt6755_pmic_rmw(u16 adr, u16 mask, int shift, u16 val);
 
 #define FH_SFSTRX_EN		BIT(2)	/* DVFS mode */
 #define FH_FHCTLX_EN		BIT(0)	/* hopping control */
@@ -86,29 +110,30 @@ struct mt6755_opp {
 	unsigned int pos;
 	unsigned int clk;
 	unsigned int cci;
+	unsigned int volt_uv;
 };
 
 /* Vendor FP(khz, pos, clk, cci) tables. */
 static const struct mt6755_opp mt6755_opps[2][8] = {
 	[MT6755_DVFS_CLUSTER_LL] = {
-		{ 1001000, 2, 1, 2 },
-		{  910000, 2, 1, 2 },
-		{  819000, 2, 1, 2 },
-		{  689000, 2, 1, 2 },
-		{  598000, 2, 1, 2 },
-		{  494000, 2, 2, 4 },
-		{  338000, 2, 2, 4 },
-		{  156000, 2, 4, 6 },
+		{ 1001000, 2, 1, 2, 1150000 },
+		{  910000, 2, 1, 2, 1112500 },
+		{  819000, 2, 1, 2, 1075000 },
+		{  689000, 2, 1, 2, 1000000 },
+		{  598000, 2, 1, 2,  968750 },
+		{  494000, 2, 2, 4,  937500 },
+		{  338000, 2, 2, 4,  900000 },
+		{  156000, 2, 4, 6,  800000 },
 	},
 	[MT6755_DVFS_CLUSTER_L] = {
-		{ 1807000, 1, 1, 2 },
-		{ 1651000, 1, 1, 2 },
-		{ 1495000, 1, 1, 2 },
-		{ 1196000, 1, 1, 2 },
-		{ 1027000, 2, 1, 2 },
-		{  871000, 2, 1, 2 },
-		{  663000, 2, 1, 2 },
-		{  286000, 2, 2, 4 },
+		{ 1807000, 1, 1, 2, 1150000 },
+		{ 1651000, 1, 1, 2, 1112500 },
+		{ 1495000, 1, 1, 2, 1075000 },
+		{ 1196000, 1, 1, 2, 1000000 },
+		{ 1027000, 2, 1, 2,  968750 },
+		{  871000, 2, 1, 2,  937500 },
+		{  663000, 2, 1, 2,  900000 },
+		{  286000, 2, 2, 4,  800000 },
 	},
 };
 
@@ -132,6 +157,26 @@ MODULE_PARM_DESC(allow_posdiv, "Allow changing PLL posdiv (crossing 1196/1027 MH
 static bool use_sema;
 module_param(use_sema, bool, 0644);
 MODULE_PARM_DESC(use_sema, "Use the secure-DVFS HP_EN semaphore (default: off)");
+
+static bool volt_scaling;
+module_param(volt_scaling, bool, 0644);
+MODULE_PARM_DESC(volt_scaling, "Scale VPROC/VSRAM with frequency (default: off)");
+
+static unsigned int volt_min_uv = 800000;
+module_param(volt_min_uv, uint, 0644);
+MODULE_PARM_DESC(volt_min_uv, "Never lower VPROC below this value (uV)");
+
+static unsigned int volt_test_uv;
+static int volt_test_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops volt_test_ops = {
+	.set = volt_test_set,
+	.get = param_get_uint,
+};
+module_param_cb(volt_test_uv, &volt_test_ops, &volt_test_uv, 0644);
+MODULE_PARM_DESC(volt_test_uv, "One-shot test: set VPROC to this uV, then restore");
+
+static struct i2c_adapter *vproc_adap;
+static DEFINE_MUTEX(vproc_lock);
 
 static unsigned int test_cluster = MT6755_DVFS_CLUSTER_L;
 module_param(test_cluster, uint, 0644);
@@ -276,6 +321,192 @@ static void sema_put(void)
 		return;
 	if (readl(sema_base) & 1)
 		writel(1, sema_base);
+}
+
+/* ---------------- VPROC / VSRAM rail control ---------------- */
+
+static struct i2c_adapter *vproc_get_adapter(void)
+{
+	struct device_node *pmic, *bus;
+	struct i2c_adapter *adap;
+
+	if (vproc_adap)
+		return vproc_adap;
+
+	pmic = of_find_compatible_node(NULL, NULL, "mediatek,mt6311-regulator");
+	if (!pmic)
+		return NULL;
+	bus = of_get_parent(pmic);
+	of_node_put(pmic);
+	if (!bus)
+		return NULL;
+	adap = of_find_i2c_adapter_by_node(bus);
+	of_node_put(bus);
+	if (!adap)
+		return NULL;
+	vproc_adap = adap;
+	return adap;
+}
+
+static int mt6311_read_byte(u8 reg, u8 *val)
+{
+	struct i2c_adapter *adap = vproc_get_adapter();
+	struct i2c_msg msg[2];
+	int ret;
+
+	if (!adap)
+		return -ENODEV;
+
+	msg[0].addr = MT6311_I2C_ADDR;
+	msg[0].flags = 0;
+	msg[0].len = 1;
+	msg[0].buf = &reg;
+	msg[1].addr = MT6311_I2C_ADDR;
+	msg[1].flags = I2C_M_RD;
+	msg[1].len = 1;
+	msg[1].buf = val;
+
+	mutex_lock(&vproc_lock);
+	ret = i2c_transfer(adap, msg, 2);
+	mutex_unlock(&vproc_lock);
+	if (ret < 0)
+		return ret;
+	return ret == 2 ? 0 : -EIO;
+}
+
+static int mt6311_write_byte(u8 reg, u8 val)
+{
+	struct i2c_adapter *adap = vproc_get_adapter();
+	u8 buf[2] = { reg, val };
+	struct i2c_msg msg = {
+		.addr = MT6311_I2C_ADDR,
+		.flags = 0,
+		.len = 2,
+		.buf = buf,
+	};
+	int ret;
+
+	if (!adap)
+		return -ENODEV;
+
+	mutex_lock(&vproc_lock);
+	ret = i2c_transfer(adap, &msg, 1);
+	mutex_unlock(&vproc_lock);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
+}
+
+static int vproc_read_uv(unsigned int *uv)
+{
+	u8 val;
+	int ret = mt6311_read_byte(MT6311_VDVFS11_CON13, &val);
+
+	if (ret)
+		return ret;
+	*uv = MT6311_VPROC_MIN_UV +
+	      (val & MT6311_VOSEL_MASK) * MT6311_VPROC_STEP_UV;
+	return 0;
+}
+
+static int vproc_write_uv(unsigned int uv)
+{
+	unsigned int sel;
+
+	if (uv < MT6311_VPROC_MIN_UV || uv > MT6311_VPROC_MAX_UV)
+		return -EINVAL;
+	sel = DIV_ROUND_CLOSEST(uv - MT6311_VPROC_MIN_UV,
+				MT6311_VPROC_STEP_UV);
+	sel = clamp(sel, 0U, (unsigned int)MT6311_VOSEL_MASK);
+	return mt6311_write_byte(MT6311_VDVFS11_CON13, sel);
+}
+
+static int vsram_read_uv(unsigned int *uv)
+{
+	u16 raw;
+	int ret = mt6755_pmic_read(MT6351_BUCK_VSRAM_PROC_CON5, &raw);
+
+	if (ret)
+		return ret;
+	*uv = MT6311_VPROC_MIN_UV +
+	      (raw & MT6351_VSRAM_VOSEL_MASK) * MT6311_VPROC_STEP_UV;
+	return 0;
+}
+
+static int vsram_write_uv(unsigned int uv)
+{
+	unsigned int sel;
+
+	if (uv < VSRAM_MIN_UV || uv > VSRAM_MAX_UV)
+		return -EINVAL;
+	sel = DIV_ROUND_CLOSEST(uv - MT6311_VPROC_MIN_UV,
+				MT6311_VPROC_STEP_UV);
+	sel = clamp(sel, 0U, (unsigned int)MT6351_VSRAM_VOSEL_MASK);
+	return mt6755_pmic_rmw(MT6351_BUCK_VSRAM_PROC_CON5,
+			       MT6351_VSRAM_VOSEL_MASK, 0, sel);
+}
+
+static unsigned int opp_volt_uv(unsigned int cluster, unsigned int khz)
+{
+	int idx = find_opp_full(cluster, khz);
+
+	if (idx < 0)
+		idx = 0;
+	return mt6755_opps[cluster][idx].volt_uv;
+}
+
+/* Voltage required by the shared rail for the given cluster state. */
+static unsigned int rail_volt_uv(unsigned int khz_ll, unsigned int khz_l)
+{
+	return max(opp_volt_uv(MT6755_DVFS_CLUSTER_LL, khz_ll),
+		   opp_volt_uv(MT6755_DVFS_CLUSTER_L, khz_l));
+}
+
+/*
+ * Raise VSRAM first, then VPROC.  On the way down lower VPROC first, then
+ * VSRAM.  Keep VSRAM at least VSRAM_DELTA_UV above VPROC, as the vendor
+ * driver does.
+ */
+static int rail_set_uv(unsigned int target_uv)
+{
+	unsigned int cur_uv, target_vsram;
+	int ret;
+
+	ret = vproc_read_uv(&cur_uv);
+	if (ret)
+		return ret;
+
+	target_uv = clamp(target_uv, volt_min_uv,
+			  (unsigned int)MT6311_VPROC_MAX_UV);
+	if (target_uv == cur_uv)
+		return 0;
+
+	if (target_uv > cur_uv) {
+		target_vsram = min(target_uv + VSRAM_DELTA_UV,
+				   (unsigned int)VSRAM_MAX_UV);
+		ret = vsram_write_uv(target_vsram);
+		if (ret)
+			return ret;
+		udelay(VOLT_SETTLE_UP_US);
+		ret = vproc_write_uv(target_uv);
+		if (ret)
+			return ret;
+		udelay(VOLT_SETTLE_UP_US);
+	} else {
+		ret = vproc_write_uv(target_uv);
+		if (ret)
+			return ret;
+		udelay(VOLT_SETTLE_DOWN_US);
+		target_vsram = max(target_uv + VSRAM_DELTA_UV,
+				   (unsigned int)VSRAM_MIN_UV);
+		ret = vsram_write_uv(target_vsram);
+		if (ret)
+			return ret;
+	}
+
+	pr_info("mt6755-dvfs: rail VPROC %u -> %u mV, VSRAM %u mV\n",
+		cur_uv / 1000, target_uv / 1000, target_vsram / 1000);
+	return 0;
 }
 
 /*
@@ -471,10 +702,56 @@ static void set_cci_source(unsigned int cluster, unsigned int khz)
 	write_mask(infracfg_base + TOP_CKMUXSEL, MUX_MASK_CCI, src << 12);
 }
 
+static int volt_test_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int uv, old = 0, now = 0, vsram = 0;
+	int ret, ret2;
+
+	if (kstrtouint(val, 0, &uv))
+		return -EINVAL;
+	if (uv < volt_min_uv || uv > MT6311_VPROC_MAX_UV) {
+		pr_err("mt6755-dvfs: volt_test_uv %u outside %u..%u\n",
+		       uv, volt_min_uv, MT6311_VPROC_MAX_UV);
+		return -EINVAL;
+	}
+
+	mutex_lock(&mt6755_dvfs_lock);
+	ret = vproc_read_uv(&old);
+	if (ret) {
+		pr_err("mt6755-dvfs: cannot read VPROC: %d\n", ret);
+		goto out;
+	}
+
+	/* Raise-only test while the rail supplies a live cluster. */
+	if (uv < old) {
+		pr_err("mt6755-dvfs: refusing to lower VPROC in test (%u -> %u mV)\n",
+		       old / 1000, uv / 1000);
+		ret = -EPERM;
+		goto out;
+	}
+
+	pr_info("mt6755-dvfs: voltage test %u -> %u mV\n",
+		old / 1000, uv / 1000);
+	ret = rail_set_uv(uv);
+	if (!ret) {
+		vproc_read_uv(&now);
+		vsram_read_uv(&vsram);
+		pr_info("mt6755-dvfs: voltage test readback VPROC=%u mV VSRAM=%u mV\n",
+			now / 1000, vsram / 1000);
+	}
+
+	ret2 = rail_set_uv(old);
+	pr_info("mt6755-dvfs: voltage test restore VPROC=%u mV -> %d\n",
+		old / 1000, ret2);
+	if (!ret)
+		ret = ret2;
+out:
+	mutex_unlock(&mt6755_dvfs_lock);
+	return ret;
+}
+
 int mt6755_dvfs_init(void)
 {
-	u16 val;
-
 	if (apmixed_base)
 		return 0;
 
@@ -503,11 +780,19 @@ int mt6755_dvfs_init(void)
 		current_khz[MT6755_DVFS_CLUSTER_LL],
 		current_khz[MT6755_DVFS_CLUSTER_L]);
 
-	if (mt6755_pmic_read(MT6351_BUCK_VSRAM_PROC_CON5, &val) == 0)
-		pr_info("mt6755-dvfs: VSRAM raw=0x%x (%u mV); VPROC is MT6311/extbuck\n",
-			val, ((val & MT6351_VSRAM_VOSEL_MASK) * 625 + 60000) / 100);
-	else
-		pr_info("mt6755-dvfs: VSRAM read failed; VPROC is MT6311/extbuck\n");
+	{
+		unsigned int vproc_uv = 0, vsram_uv = 0;
+		int vret = vproc_read_uv(&vproc_uv);
+		int sret = vsram_read_uv(&vsram_uv);
+
+		if (vret || sret)
+			pr_info("mt6755-dvfs: rail read failed VPROC=%d VSRAM=%d; VPROC is MT6311/extbuck\n",
+				vret, sret);
+		else
+			pr_info("mt6755-dvfs: VPROC=%u mV VSRAM=%u mV (delta %d mV)\n",
+				vproc_uv / 1000, vsram_uv / 1000,
+				(int)(vsram_uv - vproc_uv) / 1000);
+	}
 
 	pr_info("mt6755-dvfs: FHCTL ready (writes %s, posdiv %s, sema %s)\n",
 		enable ? "ARMED" : "disabled",
@@ -519,9 +804,9 @@ int mt6755_dvfs_init(void)
 static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 {
 	const struct mt6755_opp *cur, *opp;
-	unsigned int ckdiv_off, dds;
+	unsigned int ckdiv_off, dds, old_rail, new_rail, khz_new[2];
 	bool pos_changed = false;
-	int idx;
+	int idx, ret;
 
 	if (cluster > MT6755_DVFS_CLUSTER_L || !apmixed_base)
 		return -EINVAL;
@@ -543,6 +828,28 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 
 	if (opp->pos != cur->pos && !allow_posdiv)
 		return -EINVAL;
+
+	/*
+	 * VPROC/VSRAM are shared by both clusters.  The rail must satisfy
+	 * the higher of the two OPPs, so compute it for the new state before
+	 * touching the PLL.
+	 */
+	khz_new[0] = current_khz[MT6755_DVFS_CLUSTER_LL];
+	khz_new[1] = current_khz[MT6755_DVFS_CLUSTER_L];
+	khz_new[cluster] = khz;
+	old_rail = rail_volt_uv(current_khz[MT6755_DVFS_CLUSTER_LL],
+				current_khz[MT6755_DVFS_CLUSTER_L]);
+	new_rail = rail_volt_uv(khz_new[MT6755_DVFS_CLUSTER_LL],
+				khz_new[MT6755_DVFS_CLUSTER_L]);
+
+	if (volt_scaling && new_rail > old_rail) {
+		ret = rail_set_uv(new_rail);
+		if (ret) {
+			pr_err("mt6755-dvfs: raise rail to %u uV failed: %d\n",
+			       new_rail, ret);
+			return ret;
+		}
+	}
 
 	ckdiv_off = (cluster == MT6755_DVFS_CLUSTER_LL) ?
 		CKDIV1_SML : CKDIV1_BIG;
@@ -578,6 +885,8 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 		write_mask(infracfg_base + ckdiv_off, GENMASK(4, 0),
 			   clkdiv_sel(cur->clk));
 		set_cci_source(cluster, current_khz[cluster]);
+		if (volt_scaling && new_rail > old_rail)
+			rail_set_uv(old_rail);
 		return -EIO;
 	}
 
@@ -595,6 +904,14 @@ static int __mt6755_dvfs_set_freq(unsigned int cluster, unsigned int khz)
 			   clkdiv_sel(opp->clk));
 
 	current_khz[cluster] = khz;
+
+	if (volt_scaling && new_rail < old_rail) {
+		ret = rail_set_uv(new_rail);
+		if (ret)
+			pr_err("mt6755-dvfs: lower rail to %u uV failed: %d\n",
+			       new_rail, ret);
+	}
+
 	return 0;
 }
 
