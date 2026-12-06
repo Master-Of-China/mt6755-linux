@@ -29,6 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -242,6 +243,10 @@ struct mt6755_spm {
 	struct regmap *spm;
 	void __iomem *ddrphy;
 	void __iomem *pwrap;
+	void __iomem *pcm_mem;
+	phys_addr_t pcm_mem_phys;
+	size_t pcm_mem_size;
+	size_t pcm_mem_used;
 	/* protects the PMIC wrap table and the pwrap DVFS registers */
 	struct mutex wrap_lock;
 	struct mt6755_pmic_wrap wrap;
@@ -380,11 +385,25 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 		return -EBUSY;
 
 	if (!p->code_buf) {
-		p->code_buf = dma_alloc_coherent(spm->dev, p->code_len,
-						 &p->code_dma, GFP_KERNEL);
-		if (!p->code_buf)
-			return -ENOMEM;
-		memcpy(p->code_buf, p->code, p->code_len);
+		if (spm->pcm_mem) {
+			size_t off = ALIGN(spm->pcm_mem_used, 64);
+
+			if (off + p->code_len > spm->pcm_mem_size)
+				return -ENOSPC;
+			p->code_buf = spm->pcm_mem + off;
+			p->code_dma = spm->pcm_mem_phys + off;
+			memcpy_toio((void __iomem *)p->code_buf, p->code,
+				    p->code_len);
+			wmb();
+			spm->pcm_mem_used = off + ALIGN(p->code_len, 64);
+		} else {
+			p->code_buf = dma_alloc_coherent(spm->dev, p->code_len,
+							 &p->code_dma,
+							 GFP_KERNEL);
+			if (!p->code_buf)
+				return -ENOMEM;
+			memcpy(p->code_buf, p->code, p->code_len);
+		}
 	}
 
 	/* Reset the PCM and leave it with the clock enabled. */
@@ -1130,9 +1149,13 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	ret = mt6755_spm_wrap_suspend_pre(spm);
 	if (ret)
 		return ret;
+	dev_info(spm->dev, "suspend: PMIC wrap phase set\n");
 
 	mt6755_spm_set_power_control(spm, &c);
 	mt6755_spm_set_wakeup_event(spm, &c);
+	dev_info(spm->dev,
+		 "suspend: pwr_ctrl set, timer=%u flags=0x%x wake=0x%x\n",
+		 c.timer_val, c.pcm_flags, c.wake_src);
 
 	/* Make sure a stale SW interrupt cannot look like a PCM return. */
 	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
@@ -1166,14 +1189,17 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 		isb();
 	}
 	con0 = mt6755_spm_read(spm, PCM_CON0) & ~(IM_KICK | PCM_KICK);
+	dev_info(spm->dev, "suspend: kicking PCM (con0=0x%08x)\n", con0);
 	mt6755_spm_write(spm, PCM_CON0,
 			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_KICK);
 	mt6755_spm_write(spm, PCM_CON0,
 			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN);
 	dsb(sy);
 	isb();
+	dev_info(spm->dev, "suspend: entering WFI\n");
 	wfi();
 	isb();
+	dev_info(spm->dev, "suspend: WFI returned\n");
 
 	/*
 	 * A pending IRQ can end the WFI before the PCM has finished.  Wait
@@ -1327,6 +1353,33 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	if (!spm->pwrap)
 		dev_warn(&pdev->dev, "pwrap node missing, PMIC wrap off\n");
 
+	/*
+	 * The SPM instruction memory can only reach the lower DRAM window
+	 * (the vendor DTS uses alloc-ranges 0x40000000..0xa0000000), so keep
+	 * the PCM code in the reserved /reserved-memory/spm node instead of
+	 * whatever dma_alloc_coherent() happens to return.
+	 */
+	np = of_find_node_by_path("/reserved-memory/spm");
+	if (np) {
+		struct reserved_mem *rmem = of_reserved_mem_lookup(np);
+
+		if (rmem && rmem->size) {
+			spm->pcm_mem = ioremap(rmem->base, rmem->size);
+			if (spm->pcm_mem) {
+				spm->pcm_mem_phys = rmem->base;
+				spm->pcm_mem_size = rmem->size;
+				dev_info(&pdev->dev,
+					 "PCM code region %pa size 0x%llx\n",
+					 &rmem->base,
+					 (unsigned long long)rmem->size);
+			}
+		}
+		of_node_put(np);
+	}
+	if (!spm->pcm_mem)
+		dev_warn(&pdev->dev,
+			 "SPM reserved memory missing, falling back to DMA\n");
+
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++)
 		spm->pcm[i].name = mt6755_pcm_fw[i];
 
@@ -1357,7 +1410,7 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++) {
 		struct mt6755_pcm_info *p = &spm->pcm[i];
 
-		if (p->code_buf)
+		if (p->code_buf && !spm->pcm_mem)
 			dma_free_coherent(spm->dev, p->code_len, p->code_buf,
 					  p->code_dma);
 		if (p->fw)
@@ -1367,6 +1420,8 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 		iounmap(spm->ddrphy);
 	if (spm->pwrap)
 		iounmap(spm->pwrap);
+	if (spm->pcm_mem)
+		iounmap(spm->pcm_mem);
 	return 0;
 }
 
