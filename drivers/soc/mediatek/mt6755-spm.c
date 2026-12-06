@@ -382,9 +382,17 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	if (!p->fw || !p->code)
 		return -ENODATA;
 
+	/*
+	 * REG1_DATA == 1 means the firmware was left in its VCORE-DVFS
+	 * return state.  A previous kick leaves it set even though the FSM
+	 * is idle again; only refuse to reset a PCM that is really busy.
+	 */
 	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
-	if (r1 == 1)
-		return -EBUSY;
+	if (r1 == 1) {
+		regmap_read(spm->spm, PCM_FSM_STA, &fsm);
+		if ((fsm & 0x7fffff) != PCM_FSM_STA_DEF)
+			return -EBUSY;
+	}
 
 	if (!p->code_buf) {
 		if (spm->pcm_mem) {
