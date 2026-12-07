@@ -111,6 +111,10 @@
 
 /* ---- PMIC wrapper command table (vendor mt_spm_pmic_wrap.c) ---- */
 
+/* INFRA_AO clock-gate window; the PCM gates the i2c3 clock. */
+#define INFRA_PDN_CLR0		0x084
+#define INFRA0_I2C3_CLK		BIT(14)
+
 #define PWRAP_DVFS_ADR0		0x10c
 #define PWRAP_DVFS_WDATA0	0x110
 #define PWRAP_DVFS_STRIDE	8
@@ -265,6 +269,7 @@ struct mt6755_spm {
 	struct regmap *spm;
 	void __iomem *ddrphy;
 	void __iomem *pwrap;
+	struct regmap *infracfg;
 	void __iomem *pcm_mem;
 	phys_addr_t pcm_mem_phys;
 	size_t pcm_mem_size;
@@ -1175,6 +1180,20 @@ static void mt6755_spm_clean_after_wakeup(struct mt6755_spm *spm)
 extern void mtk_wdt_suspend_notify(void);
 extern void mtk_wdt_resume_notify(void);
 
+/*
+ * The suspend PCM contains an I2C3 transaction for the MT6311 (VPROC)
+ * and leaves the i2c3 clock gate closed.  Mainline models that clock as
+ * a dummy fixed-clock, so nothing reopens the real INFRA gate; the next
+ * I2C3 transfer then sees an all-zero controller.  Reopen it here until
+ * the real clock gate is modelled.
+ */
+static void mt6755_spm_restore_infra(struct mt6755_spm *spm)
+{
+	if (!spm->infracfg)
+		return;
+	regmap_write(spm->infracfg, INFRA_PDN_CLR0, INFRA0_I2C3_CLK);
+}
+
 static void mt6755_spm_save_state(struct mt6755_spm *spm,
 				  struct mt6755_spm_state *st)
 {
@@ -1364,6 +1383,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	disable_irq(spm->irq);
 
 	mt6755_spm_restore_state(spm, &saved);
+	mt6755_spm_restore_infra(spm);
 	mt6755_spm_wrap_suspend_post(spm);
 	mtk_wdt_resume_notify();
 
@@ -1492,6 +1512,16 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	}
 	if (!spm->pwrap)
 		dev_warn(&pdev->dev, "pwrap node missing, PMIC wrap off\n");
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6755-infracfg");
+	if (np) {
+		spm->infracfg = syscon_node_to_regmap(np);
+		of_node_put(np);
+	}
+	if (IS_ERR(spm->infracfg)) {
+		dev_warn(&pdev->dev, "infracfg missing, i2c3 gate restore off\n");
+		spm->infracfg = NULL;
+	}
 
 	/*
 	 * The SPM instruction memory can only reach the lower DRAM window
