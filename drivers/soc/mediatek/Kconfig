@@ -76,6 +76,7 @@ config MT6755_SPM
 	tristate "MediaTek MT6755 SPM/PCM support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on MTK_PMIC_WRAP
+	depends on MEDIATEK_WATCHDOG
 	select REGMAP
 	help
 	  Support for the MT6755 SPM/PCM. It validates the DRAM/PHY state

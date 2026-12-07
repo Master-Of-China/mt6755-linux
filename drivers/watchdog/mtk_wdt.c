@@ -115,6 +115,9 @@ static const struct mtk_wdt_data mt6755_data = {
 	.toprgu_sw_rst_num = MT6755_TOPRGU_SW_RST_NUM,
 };
 
+/* Set while the SPM/PCM driver is inside its suspend kick. */
+static struct mtk_wdt_dev *mtk_wdt_global;
+
 static int toprgu_reset_update(struct reset_controller_dev *rcdev,
 			       unsigned long id, bool assert)
 {
@@ -296,6 +299,27 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 	return 0;
 }
 
+/*
+ * The SPM/PCM kick runs with IRQs disabled, so the userspace watchdog
+ * daemon cannot ping the hardware.  Stop it for the duration of the kick
+ * and start it again afterwards, mirroring the system-suspend callbacks.
+ */
+void mtk_wdt_suspend_notify(void)
+{
+	if (mtk_wdt_global && watchdog_active(&mtk_wdt_global->wdt_dev))
+		mtk_wdt_stop(&mtk_wdt_global->wdt_dev);
+}
+EXPORT_SYMBOL_GPL(mtk_wdt_suspend_notify);
+
+void mtk_wdt_resume_notify(void)
+{
+	if (mtk_wdt_global && watchdog_active(&mtk_wdt_global->wdt_dev)) {
+		mtk_wdt_start(&mtk_wdt_global->wdt_dev);
+		mtk_wdt_ping(&mtk_wdt_global->wdt_dev);
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_wdt_resume_notify);
+
 static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
 				  unsigned int timeout)
 {
@@ -365,6 +389,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, mtk_wdt);
+	mtk_wdt_global = mtk_wdt;
 
 	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mtk_wdt->wdt_base))

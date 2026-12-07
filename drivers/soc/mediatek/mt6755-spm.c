@@ -243,6 +243,23 @@ struct mt6755_wake_status {
 	u32 isr;
 };
 
+struct mt6755_spm_state {
+	u32 ap_standby_con;
+	u32 src_req;
+	u32 src_mask;
+	u32 src2_mask;
+	u32 clk_con;
+	u32 wfi[8];
+	u32 wakeup_event_mask;
+	u32 irq_mask;
+	u32 pcm_timer_val;
+	u32 pcm_con1;
+	u32 mas_pause;
+	u32 mas_pause2;
+	u32 pcm_pwr_io;
+	u32 cpu_wakeup;
+};
+
 struct mt6755_spm {
 	struct device *dev;
 	struct regmap *spm;
@@ -1154,6 +1171,55 @@ static void mt6755_spm_clean_after_wakeup(struct mt6755_spm *spm)
 	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
 }
 
+/* Provided by drivers/watchdog/mtk_wdt.c (CONFIG_MEDIATEK_WATCHDOG). */
+extern void mtk_wdt_suspend_notify(void);
+extern void mtk_wdt_resume_notify(void);
+
+static void mt6755_spm_save_state(struct mt6755_spm *spm,
+				  struct mt6755_spm_state *st)
+{
+	unsigned int i;
+
+	st->ap_standby_con = mt6755_spm_read(spm, SPM_AP_STANDBY_CON);
+	st->src_req = mt6755_spm_read(spm, SPM_SRC_REQ);
+	st->src_mask = mt6755_spm_read(spm, SPM_SRC_MASK);
+	st->src2_mask = mt6755_spm_read(spm, SPM_SRC2_MASK);
+	st->clk_con = mt6755_spm_read(spm, SPM_CLK_CON);
+	for (i = 0; i < ARRAY_SIZE(st->wfi); i++)
+		st->wfi[i] = mt6755_spm_read(spm, MP0_CPU0_WFI_EN + 4 * i);
+	st->wakeup_event_mask = mt6755_spm_read(spm, SPM_WAKEUP_EVENT_MASK);
+	st->irq_mask = mt6755_spm_read(spm, SPM_IRQ_MASK);
+	st->pcm_timer_val = mt6755_spm_read(spm, PCM_TIMER_VAL);
+	st->pcm_con1 = mt6755_spm_read(spm, PCM_CON1);
+	st->mas_pause = mt6755_spm_read(spm, SPM_MAS_PAUSE_MASK_B);
+	st->mas_pause2 = mt6755_spm_read(spm, SPM_MAS_PAUSE2_MASK_B);
+	st->pcm_pwr_io = mt6755_spm_read(spm, PCM_PWR_IO_EN);
+	st->cpu_wakeup = mt6755_spm_read(spm, SPM_CPU_WAKEUP_EVENT);
+}
+
+static void mt6755_spm_restore_state(struct mt6755_spm *spm,
+				     const struct mt6755_spm_state *st)
+{
+	unsigned int i;
+
+	mt6755_spm_write(spm, SPM_AP_STANDBY_CON, st->ap_standby_con);
+	mt6755_spm_write(spm, SPM_SRC_REQ, st->src_req);
+	mt6755_spm_write(spm, SPM_SRC_MASK, st->src_mask);
+	mt6755_spm_write(spm, SPM_SRC2_MASK, st->src2_mask);
+	mt6755_spm_write(spm, SPM_CLK_CON, st->clk_con);
+	for (i = 0; i < ARRAY_SIZE(st->wfi); i++)
+		mt6755_spm_write(spm, MP0_CPU0_WFI_EN + 4 * i, st->wfi[i]);
+	mt6755_spm_write(spm, SPM_WAKEUP_EVENT_MASK, st->wakeup_event_mask);
+	mt6755_spm_write(spm, SPM_IRQ_MASK, st->irq_mask);
+	mt6755_spm_write(spm, PCM_TIMER_VAL, st->pcm_timer_val);
+	mt6755_spm_write(spm, PCM_CON1,
+			 SPM_REGWR_CFG_KEY | (st->pcm_con1 & ~PCM_TIMER_EN));
+	mt6755_spm_write(spm, SPM_MAS_PAUSE_MASK_B, st->mas_pause);
+	mt6755_spm_write(spm, SPM_MAS_PAUSE2_MASK_B, st->mas_pause2);
+	mt6755_spm_write(spm, PCM_PWR_IO_EN, st->pcm_pwr_io);
+	mt6755_spm_write(spm, SPM_CPU_WAKEUP_EVENT, st->cpu_wakeup);
+}
+
 static irqreturn_t mt6755_spm_irq(int irq, void *data)
 {
 	struct mt6755_spm *spm = data;
@@ -1174,6 +1240,7 @@ static irqreturn_t mt6755_spm_irq(int irq, void *data)
 static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 {
 	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
+	struct mt6755_spm_state saved;
 	unsigned long flags;
 	u32 con0, pc = 0, r12 = 0;
 	u64 pctl = 0, vctl = 0;
@@ -1214,6 +1281,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	if (ret)
 		return ret;
 	dev_info(spm->dev, "suspend: PMIC wrap phase set\n");
+	mt6755_spm_save_state(spm, &saved);
 
 	mt6755_spm_set_power_control(spm, &c);
 	mt6755_spm_set_wakeup_event(spm, &c);
@@ -1243,6 +1311,8 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 * The PCM runs while this CPU sits in WFI.  Keep IRQs and preemption
 	 * off so no handler touches PMIC/DRAM before the PCM has returned.
 	 */
+	/* The userspace watchdog daemon cannot ping during the WFI. */
+	mtk_wdt_suspend_notify();
 	/* The SPM wake line must be enabled at the GIC or WFI never returns. */
 	enable_irq(spm->irq);
 	preempt_disable();
@@ -1272,7 +1342,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 * for the PCM return marker (assert PC, wake source or SW_INT0)
 	 * instead of resetting a live PCM.  The PCM timer bounds the wait.
 	 */
-	for (i = 0; i < min_t(unsigned int, seconds + 3, 15U) * 1000; i++) {
+	for (i = 0; i < min_t(unsigned int, seconds + 5, 120U) * 1000; i++) {
 		pc = mt6755_spm_read(spm, PCM_REG_DATA_INI);
 		r12 = mt6755_spm_read(spm, SPM_SW_RSV_0);
 		if (pc || r12 ||
@@ -1293,13 +1363,15 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	preempt_enable();
 	disable_irq(spm->irq);
 
+	mt6755_spm_restore_state(spm, &saved);
+	mt6755_spm_wrap_suspend_post(spm);
+	mtk_wdt_resume_notify();
+
 	if (!done) {
 		dev_err(spm->dev, "PCM did not return within %us\n",
-			min_t(unsigned int, seconds + 3, 15U));
+			min_t(unsigned int, seconds + 5, 120U));
 		return -ETIMEDOUT;
 	}
-
-	mt6755_spm_wrap_suspend_post(spm);
 
 	dev_info(spm->dev,
 		 "PCM kick #%u done: r12=0x%08x sta=0x%08x ext=0x%08x timer=0x%08x isr=0x%08x\n",
