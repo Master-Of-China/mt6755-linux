@@ -77,6 +77,7 @@ config MT6755_SPM
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on MTK_PMIC_WRAP
 	depends on MEDIATEK_WATCHDOG
+	depends on CPU_IDLE
 	select REGMAP
 	help
 	  Support for the MT6755 SPM/PCM. It validates the DRAM/PHY state

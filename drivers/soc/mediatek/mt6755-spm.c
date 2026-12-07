@@ -32,6 +32,7 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/psci.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -318,6 +319,20 @@ MODULE_PARM_DESC(suspend_timer, "PCM timer wake in seconds for the suspend test 
 static bool mask_timer = true;
 module_param(mask_timer, bool, 0644);
 MODULE_PARM_DESC(mask_timer, "Mask the arch timer around the PCM WFI (default on)");
+
+/*
+ * Use PSCI CPU_SUSPEND instead of a bare WFI.  This is what the vendor
+ * mt_cpu_dormant() path does when CPU PDN is enabled: the CPU context
+ * is saved by cpu_suspend() and ATF powers the core down/up.  Off by
+ * default so the existing raw-WFI path stays unchanged.
+ */
+static bool use_psci;
+module_param(use_psci, bool, 0644);
+MODULE_PARM_DESC(use_psci, "Use PSCI CPU_SUSPEND instead of raw WFI (default off)");
+
+static unsigned int psci_state = 0x00010000;
+module_param(psci_state, uint, 0644);
+MODULE_PARM_DESC(psci_state, "PSCI power state passed to CPU_SUSPEND (default 0x00010000)");
 
 /* Firmware format: u16 words, words*4 bytes of code, 72-byte pcm_desc
  * (size/sess/replace/addr_2nd/reserved + vec0..vec15), then the version. */
@@ -1351,10 +1366,19 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 			 con0 | SPM_REGWR_CFG_KEY | PCM_CK_EN);
 	dsb(sy);
 	isb();
-	dev_info(spm->dev, "suspend: entering WFI\n");
-	wfi();
-	isb();
-	dev_info(spm->dev, "suspend: WFI returned\n");
+	if (use_psci) {
+		int pret;
+
+		dev_info(spm->dev, "suspend: entering PSCI state 0x%x\n",
+			 psci_state);
+		pret = psci_cpu_suspend_enter(psci_state);
+		dev_info(spm->dev, "suspend: PSCI returned %d\n", pret);
+	} else {
+		dev_info(spm->dev, "suspend: entering WFI\n");
+		wfi();
+		isb();
+		dev_info(spm->dev, "suspend: WFI returned\n");
+	}
 
 	/*
 	 * A pending IRQ can end the WFI before the PCM has finished.  Wait
