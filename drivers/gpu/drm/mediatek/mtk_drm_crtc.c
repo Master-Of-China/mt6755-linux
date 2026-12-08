@@ -695,6 +695,15 @@ static void mtk_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
+
+	/*
+	 * The first successful CRTC enable is the safe point to allow the
+	 * parent mmsys device to runtime-suspend: mtk_crtc_ddp_hw_init()
+	 * already holds a runtime-PM reference on the DRM device (a child of
+	 * mmsys), so genpd will keep the DIS domain powered until that
+	 * reference is dropped in mtk_crtc_ddp_hw_fini().
+	 */
+	mtk_mmsys_rpm_enable(mtk_crtc->mmsys_dev);
 }
 
 static void mtk_drm_crtc_atomic_disable(struct drm_crtc *crtc,
