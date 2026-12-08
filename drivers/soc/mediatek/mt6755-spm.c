@@ -428,6 +428,16 @@ module_param(pause_wdt, bool, 0644);
 MODULE_PARM_DESC(pause_wdt, "Stop the watchdog around the kick (default off)");
 
 /*
+ * Hardware fallback for experiments with pause_wdt=1: arm the PCM
+ * watchdog for timer + 30 s.  If the PCM/PSCI never returns, the SPM
+ * resets the SoC without needing the AP watchdog.  Off by default; the
+ * vendor uses the same mechanism (SPM_PCMWDT_EN).
+ */
+static bool pcm_wdt;
+module_param(pcm_wdt, bool, 0644);
+MODULE_PARM_DESC(pcm_wdt, "Arm the PCM watchdog (timer + 30 s) around the kick (default off)");
+
+/*
  * Use PSCI CPU_SUSPEND instead of a bare WFI.  This is what the vendor
  * mt_cpu_dormant() path does when CPU PDN is enabled: the CPU context
  * is saved by cpu_suspend() and ATF powers the core down/up.  Off by
@@ -993,6 +1003,8 @@ DEFINE_SHOW_ATTRIBUTE(state);
 #define SPM_CLK_CON		0x00c
 #define SPM_AP_STANDBY_CON	0x014
 #define PCM_TIMER_VAL		0x030
+#define PCM_WDT_VAL		0x034
+#define PCM_WDT_TIMEOUT		(30 * 32768)
 #define SPM_IRQ_MASK		0x0b4
 #define SPM_SRC_REQ		0x0b8
 #define SPM_SRC_MASK		0x0bc
@@ -1562,11 +1574,15 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	c.timer_val = seconds * 32768;
 	/*
 	 * Keep EINT armed even in timer mode: the RTC alarm is the fallback
-	 * if the PCM timer value is wrong.
+	 * if the PCM timer value is wrong.  In chunked mode only the PCM
+	 * timer and EINT may wake the kick; CONN2AP/MD1_WDT/MD2_WDT etc.
+	 * would otherwise cut almost every chunk short.
 	 */
-	c.wake_src = timer_only ?
-		(WAKE_SRC_PCM_TIMER | WAKE_SRC_EINT | WAKE_SRC_EINT_SECURE) :
-		WAKE_SRC_FOR_SUSPEND;
+	if (timer_only || (s2idle_chunked && s2idle_cpu_pdn))
+		c.wake_src = WAKE_SRC_PCM_TIMER | WAKE_SRC_EINT |
+			     WAKE_SRC_EINT_SECURE;
+	else
+		c.wake_src = WAKE_SRC_FOR_SUSPEND;
 
 	mt6755_spm_save_state(spm, &saved);
 	mt6755_spm_set_power_control(spm, &c);
@@ -1636,6 +1652,19 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 				 "suspend: vendor dormant unavailable (hwirq %u)\n",
 				 hwirq);
 		}
+	}
+	if (pcm_wdt) {
+		u32 con1 = mt6755_spm_read(spm, PCM_CON1);
+
+		mt6755_spm_write(spm, PCM_WDT_VAL,
+				 c.timer_val + PCM_WDT_TIMEOUT);
+		con1 &= ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
+		mt6755_spm_write(spm, PCM_CON1, SPM_REGWR_CFG_KEY | con1);
+		mt6755_spm_write(spm, PCM_CON1,
+				 SPM_REGWR_CFG_KEY | con1 | PCM_WDT_EN);
+		dev_info(spm->dev,
+			 "suspend: PCM WDT armed val=0x%x\n",
+			 c.timer_val + PCM_WDT_TIMEOUT);
 	}
 	con0 = mt6755_spm_read(spm, PCM_CON0) & ~(IM_KICK | PCM_KICK);
 	dev_info(spm->dev, "suspend: kicking PCM (con0=0x%08x)\n", con0);
