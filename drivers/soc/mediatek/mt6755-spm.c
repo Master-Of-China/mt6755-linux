@@ -321,6 +321,16 @@ module_param(mask_timer, bool, 0644);
 MODULE_PARM_DESC(mask_timer, "Mask the arch timer around the PCM WFI (default on)");
 
 /*
+ * Keep the hardware watchdog running for risky experiments.  The userspace
+ * watchdog daemon cannot ping while the kick holds IRQs off, so a 3 s PCM
+ * timer with the watchdog left running gives a ~20 s self-recovery window if
+ * the wake path is broken.  The safe path keeps pausing it.
+ */
+static bool pause_wdt = true;
+module_param(pause_wdt, bool, 0644);
+MODULE_PARM_DESC(pause_wdt, "Stop the watchdog around the kick (default on)");
+
+/*
  * Use PSCI CPU_SUSPEND instead of a bare WFI.  This is what the vendor
  * mt_cpu_dormant() path does when CPU PDN is enabled: the CPU context
  * is saved by cpu_suspend() and ATF powers the core down/up.  Off by
@@ -1346,7 +1356,8 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 * off so no handler touches PMIC/DRAM before the PCM has returned.
 	 */
 	/* The userspace watchdog daemon cannot ping during the WFI. */
-	mtk_wdt_suspend_notify();
+	if (pause_wdt)
+		mtk_wdt_suspend_notify();
 	/* The SPM wake line must be enabled at the GIC or WFI never returns. */
 	enable_irq(spm->irq);
 	preempt_disable();
@@ -1409,7 +1420,8 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	mt6755_spm_restore_state(spm, &saved);
 	mt6755_spm_restore_infra(spm);
 	mt6755_spm_wrap_suspend_post(spm);
-	mtk_wdt_resume_notify();
+	if (pause_wdt)
+		mtk_wdt_resume_notify();
 
 	if (!done) {
 		dev_err(spm->dev, "PCM did not return within %us\n",
