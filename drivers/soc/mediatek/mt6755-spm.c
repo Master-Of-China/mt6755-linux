@@ -19,6 +19,7 @@
  */
 
 #include <linux/cpu.h>
+#include <linux/cpu_pm.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -1372,9 +1373,21 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	if (use_psci) {
 		int pret;
 
+		/*
+		 * The vendor mt_cpu_dormant() calls cpu_pm_suspend() around
+		 * the PSCI call.  The CPU PM notifiers save the GIC CPU
+		 * interface / arch timer state; the cpuidle path does this
+		 * too, a bare psci_cpu_suspend_enter() does not.
+		 */
 		dev_info(spm->dev, "suspend: entering PSCI state 0x%x\n",
 			 psci_state);
-		pret = psci_cpu_suspend_enter(psci_state);
+		pret = cpu_pm_enter();
+		if (pret) {
+			dev_err(spm->dev, "cpu_pm_enter failed: %d\n", pret);
+		} else {
+			pret = psci_cpu_suspend_enter(psci_state);
+			cpu_pm_exit();
+		}
 		dev_info(spm->dev, "suspend: PSCI returned %d\n", pret);
 	} else {
 		dev_info(spm->dev, "suspend: entering WFI\n");
