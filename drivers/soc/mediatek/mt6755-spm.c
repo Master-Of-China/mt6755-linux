@@ -2005,8 +2005,14 @@ static int mt6755_spm_pm_notifier(struct notifier_block *nb,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		if (!s2idle_cpu_pdn || !spm || spm->s2idle_cpus_offlined)
+		if (!s2idle_cpu_pdn || !spm)
 			return NOTIFY_DONE;
+		/*
+		 * The deferred online work from the previous chunk may still
+		 * be pending or running.  Cancel it and offline whatever it
+		 * managed to bring up; otherwise .prepare can see more than
+		 * one online CPU and refuse the next chunk.
+		 */
 		cancel_delayed_work_sync(&spm->s2idle_online_work);
 		ret = mt6755_spm_offline_secondaries();
 		if (ret)
