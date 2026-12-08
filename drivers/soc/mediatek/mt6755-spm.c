@@ -335,6 +335,17 @@ struct mt6755_spm {
 	unsigned int wake_seq;
 	struct mt6755_wake_status wake;
 	struct mt6755_pcm_info pcm[ARRAY_SIZE(mt6755_pcm_fw)];
+	/* module parameters saved while s2idle_cpu_pdn is active */
+	struct {
+		unsigned int suspend_flags;
+		unsigned int psci_state;
+		bool use_psci;
+		bool vendor_dormant;
+		bool vendor_cirq;
+		bool valid;
+	} s2idle_saved;
+	bool s2idle_cpus_offlined;
+	struct delayed_work s2idle_online_work;
 };
 
 static struct mt6755_spm *mt6755_spm_global;
@@ -372,6 +383,21 @@ static bool s2idle_kick;
 module_param(s2idle_kick, bool, 0644);
 MODULE_PARM_DESC(s2idle_kick, "Run the SPM kick from the s2idle syscore phase (default off)");
 
+/*
+ * Real CPU+INFRA PDN needs a single online CPU: PSCI CPU_SUSPEND with
+ * affinity_level 1 can only power the cluster down when the other cores
+ * are offline, and the vendor GIC/CIRQ save path assumes one core.  When
+ * this is enabled a priority-1 PM notifier offlines CPU1-7 before the PM
+ * core disables hotplug, and .prepare forces the validated 0x2bc /
+ * PSCI 0x1010000 / vendor-dormant configuration for the transition.
+ * A deferred work onlines the CPUs again after PM_POST_SUSPEND.  It is
+ * opt-in because it changes the suspend path.
+ */
+static bool s2idle_cpu_pdn;
+module_param(s2idle_cpu_pdn, bool, 0644);
+MODULE_PARM_DESC(s2idle_cpu_pdn,
+		 "Offline CPU1-7 and run CPU+INFRA PDN from s2idle (default off)");
+
 static unsigned int s2idle_timer = 5;
 module_param(s2idle_timer, uint, 0644);
 MODULE_PARM_DESC(s2idle_timer, "PCM timer fallback used by the s2idle kick (default 5 s)");
@@ -381,14 +407,14 @@ module_param(mask_timer, bool, 0644);
 MODULE_PARM_DESC(mask_timer, "Mask the arch timer around the PCM WFI (default on)");
 
 /*
- * Keep the hardware watchdog running for risky experiments.  The userspace
- * watchdog daemon cannot ping while the kick holds IRQs off, so a 3 s PCM
- * timer with the watchdog left running gives a ~20 s self-recovery window if
- * the wake path is broken.  The safe path keeps pausing it.
+ * Keep the hardware watchdog enabled by default, as requested.  The
+ * userspace daemon cannot ping while the kick holds IRQs off, so a kick
+ * longer than the WDT timeout resets the phone instead of hanging.  Set
+ * pause_wdt=1 only for long, explicitly agreed measurements.
  */
-static bool pause_wdt = true;
+static bool pause_wdt;
 module_param(pause_wdt, bool, 0644);
-MODULE_PARM_DESC(pause_wdt, "Stop the watchdog around the kick (default on)");
+MODULE_PARM_DESC(pause_wdt, "Stop the watchdog around the kick (default off)");
 
 /*
  * Use PSCI CPU_SUSPEND instead of a bare WFI.  This is what the vendor
@@ -499,7 +525,7 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	struct mt6755_pcm_info *p;
 	u32 con0, con1, fsm, r1, ptr, len;
 
-	if (!allow_pcm && !allow_suspend)
+	if (!allow_pcm && !allow_suspend && !s2idle_cpu_pdn)
 		return -EPERM;
 
 	p = mt6755_spm_find_pcm(spm, name);
@@ -1766,52 +1792,215 @@ static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
 
 static bool s2idle_prepared;
 
+static bool mt6755_spm_s2idle_enabled(void)
+{
+	return s2idle_kick || s2idle_cpu_pdn;
+}
+
+static int mt6755_spm_offline_secondaries(void)
+{
+	unsigned int cpu;
+	int ret;
+
+	for_each_possible_cpu(cpu) {
+		if (cpu == 0 || !cpu_online(cpu))
+			continue;
+		ret = remove_cpu(cpu);
+		if (ret) {
+			pr_err("mt6755-spm: cannot offline cpu%u: %d\n",
+			       cpu, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int mt6755_spm_online_secondaries(void)
+{
+	unsigned int cpu;
+	int ret, err = 0;
+
+	for_each_possible_cpu(cpu) {
+		if (cpu == 0 || !cpu_present(cpu) || cpu_online(cpu))
+			continue;
+		ret = add_cpu(cpu);
+		if (ret) {
+			pr_warn("mt6755-spm: cannot online cpu%u: %d\n",
+				cpu, ret);
+			if (!err)
+				err = ret;
+		}
+	}
+	return err;
+}
+
+static void mt6755_spm_s2idle_restore_params(struct mt6755_spm *spm)
+{
+	if (!spm->s2idle_saved.valid)
+		return;
+
+	suspend_flags = spm->s2idle_saved.suspend_flags;
+	psci_state = spm->s2idle_saved.psci_state;
+	use_psci = spm->s2idle_saved.use_psci;
+	vendor_dormant = spm->s2idle_saved.vendor_dormant;
+	vendor_cirq = spm->s2idle_saved.vendor_cirq;
+	spm->s2idle_saved.valid = false;
+}
+
 static int mt6755_spm_prepare(struct device *dev)
 {
 	struct mt6755_spm *spm = dev_get_drvdata(dev);
 	int ret;
 
-	if (!s2idle_kick)
+	if (!mt6755_spm_s2idle_enabled())
 		return 0;
-	if (!allow_suspend)
+	if (!allow_suspend && !s2idle_cpu_pdn)
 		return -EPERM;
 	if (!spm->pwrap || spm->irq <= 0)
 		return -ENODEV;
 
+	if (s2idle_cpu_pdn) {
+		spm->s2idle_saved.suspend_flags = suspend_flags;
+		spm->s2idle_saved.psci_state = psci_state;
+		spm->s2idle_saved.use_psci = use_psci;
+		spm->s2idle_saved.vendor_dormant = vendor_dormant;
+		spm->s2idle_saved.vendor_cirq = vendor_cirq;
+		spm->s2idle_saved.valid = true;
+
+		/* The validated CPU+INFRA PDN configuration. */
+		suspend_flags = SPM_FLAG_DIS_DDRPHY_PDN |
+				SPM_FLAG_DIS_VCORE_DVS |
+				SPM_FLAG_DIS_VCORE_DFS |
+				SPM_FLAG_DIS_DPD |
+				SPM_FLAG_DIS_MD_INFRA_PDN |
+				SPM_FLAG_DIS_VPROC_VSRAM_DVS;
+		use_psci = true;
+		psci_state = 0x1010000;
+		vendor_dormant = true;
+		vendor_cirq = true;
+
+		if (!pause_wdt && s2idle_timer > 20)
+			dev_warn(spm->dev,
+				 "s2idle_timer=%us exceeds the WDT-safe window, use pause_wdt=1 for long kicks\n",
+				 s2idle_timer);
+
+		if (num_online_cpus() != 1) {
+			dev_err(spm->dev,
+				"CPU+INFRA PDN needs one online CPU, have %u\n",
+				num_online_cpus());
+			ret = -EBUSY;
+			goto out_restore;
+		}
+	}
+
 	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
 	if (ret)
-		return ret;
+		goto out_restore;
+
+	mt6755_spm_pmic_pre(spm);
 	ret = mt6755_spm_wrap_suspend_pre(spm);
-	if (ret)
-		return ret;
+	if (ret) {
+		mt6755_spm_pmic_post(spm);
+		goto out_restore;
+	}
 
 	s2idle_prepared = true;
-	dev_info(spm->dev, "s2idle prepare: PCM loaded, wrap SUSPEND\n");
+	dev_info(spm->dev, "s2idle prepare: PCM loaded, wrap SUSPEND%s\n",
+		 s2idle_cpu_pdn ? ", CPU+INFRA PDN" : "");
 	return 0;
+
+out_restore:
+	mt6755_spm_s2idle_restore_params(spm);
+	return ret;
 }
 
 static void mt6755_spm_complete(struct device *dev)
 {
 	struct mt6755_spm *spm = dev_get_drvdata(dev);
 
-	if (!s2idle_kick)
+	if (!mt6755_spm_s2idle_enabled())
 		return;
 	s2idle_prepared = false;
 	if (spm->pwrap)
 		mt6755_spm_wrap_suspend_post(spm);
+	mt6755_spm_pmic_post(spm);
+	mt6755_spm_s2idle_restore_params(spm);
 }
+
+static void mt6755_spm_s2idle_online_work(struct work_struct *work)
+{
+	struct mt6755_spm *spm = container_of(to_delayed_work(work),
+					      struct mt6755_spm,
+					      s2idle_online_work);
+	int ret;
+
+	if (!spm->s2idle_cpus_offlined)
+		return;
+
+	ret = mt6755_spm_online_secondaries();
+	if (ret) {
+		/*
+		 * The POST notifier may run before the CPU-hotplug one has
+		 * re-enabled hotplug.  Retry shortly; this also covers the
+		 * notifier rollback path.
+		 */
+		schedule_delayed_work(&spm->s2idle_online_work,
+				      msecs_to_jiffies(500));
+		return;
+	}
+	spm->s2idle_cpus_offlined = false;
+}
+
+/*
+ * The PM core disables CPU hotplug from its own PM_SUSPEND_PREPARE notifier,
+ * so the offline has to happen before that one.  A priority-1 notifier runs
+ * first on suspend.  The online is deferred because the POST notification
+ * runs before the CPU-hotplug notifier re-enables hotplug.
+ */
+static int mt6755_spm_pm_notifier(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct mt6755_spm *spm = mt6755_spm_global;
+	int ret;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (!s2idle_cpu_pdn || !spm || spm->s2idle_cpus_offlined)
+			return NOTIFY_DONE;
+		cancel_delayed_work_sync(&spm->s2idle_online_work);
+		ret = mt6755_spm_offline_secondaries();
+		if (ret)
+			return notifier_from_errno(ret);
+		spm->s2idle_cpus_offlined = true;
+		return NOTIFY_OK;
+	case PM_POST_SUSPEND:
+		if (spm && spm->s2idle_cpus_offlined)
+			schedule_delayed_work(&spm->s2idle_online_work,
+					      msecs_to_jiffies(1000));
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mt6755_spm_pm_nb = {
+	.notifier_call = mt6755_spm_pm_notifier,
+	.priority = 1,
+};
 
 static int mt6755_spm_syscore_suspend(void)
 {
-	if (!s2idle_kick || !s2idle_prepared || !mt6755_spm_global)
+	if (!mt6755_spm_s2idle_enabled() || !s2idle_prepared ||
+	    !mt6755_spm_global)
 		return 0;
 
 	/*
-	 * mtk_wdt's device-suspend callback stopped the watchdog.  Restart
-	 * it for the WFI: if the PCM never returns, the 20 s hardware
-	 * watchdog resets the phone even when nobody can press the button.
+	 * mtk_wdt's device-suspend callback stopped the watchdog.  With
+	 * pause_wdt=0 restart it for the WFI: if the PCM never returns, the
+	 * hardware watchdog resets the phone even when nobody can press a
+	 * button.  pause_wdt=1 is only for agreed long measurements.
 	 */
-	mtk_wdt_resume_notify();
+	if (!pause_wdt)
+		mtk_wdt_resume_notify();
 	mt6755_spm_kick_atomic(mt6755_spm_global, false, s2idle_timer);
 	return 0;
 }
@@ -1832,11 +2021,17 @@ static struct syscore_ops mt6755_spm_syscore_ops = {
  */
 static int mt6755_spm_s2idle_prepare_late(void)
 {
-	if (!s2idle_kick || !s2idle_prepared || !mt6755_spm_global)
+	if (!mt6755_spm_s2idle_enabled() || !s2idle_prepared ||
+	    !mt6755_spm_global)
 		return 0;
 
-	/* mtk_wdt's device-suspend callback stopped it; restart for the WFI. */
-	mtk_wdt_resume_notify();
+	/*
+	 * mtk_wdt's device-suspend callback stopped it.  pause_wdt=0 keeps
+	 * the requested WDT-on policy for the risky WFI; pause_wdt=1 leaves
+	 * it stopped for long measurements.
+	 */
+	if (!pause_wdt)
+		mtk_wdt_resume_notify();
 	mt6755_spm_kick_atomic(mt6755_spm_global, false, s2idle_timer);
 	return 0;
 }
@@ -2052,6 +2247,8 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	mt6755_spm_global = spm;
 	register_syscore_ops(&mt6755_spm_syscore_ops);
 	s2idle_set_ops(&mt6755_spm_s2idle_ops);
+	INIT_DELAYED_WORK(&spm->s2idle_online_work, mt6755_spm_s2idle_online_work);
+	register_pm_notifier(&mt6755_spm_pm_nb);
 	dev_info(&pdev->dev, "SPM/PCM ready (step 2, suspend gated by allow_suspend)\n");
 	return 0;
 }
@@ -2062,6 +2259,8 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 	unsigned int i;
 
 	cancel_delayed_work_sync(&spm->load_work);
+	unregister_pm_notifier(&mt6755_spm_pm_nb);
+	cancel_delayed_work_sync(&spm->s2idle_online_work);
 	unregister_syscore_ops(&mt6755_spm_syscore_ops);
 	s2idle_set_ops(NULL);
 	mt6755_spm_global = NULL;
