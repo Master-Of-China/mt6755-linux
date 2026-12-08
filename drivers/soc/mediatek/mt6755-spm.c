@@ -25,6 +25,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -79,6 +80,40 @@
 #define SCP_APB_INTERNAL_EN	BIT(14)
 #define PCM_SW_RESET		BIT(15)
 #define PCM_FSM_STA_DEF		0x00048490
+
+/*
+ * Vendor CPU-PDN dormant preparation.  Before mt_cpu_dormant() the vendor
+ * SPM code masks every GIC IRQ except the SPM wake IRQ, then clones the GIC
+ * configuration into the always-on SYS_CIRQ so the wake event still reaches
+ * the core while the GIC is powered down.
+ *
+ * Addresses from the vendor DTS: GIC distributor 0x10231000, INT_POL_CTL0
+ * 0x10200620 (GIC reg index 2 in the vendor binding), SYS_CIRQ 0x10204000
+ * (168 lines, SPI offset 72 => GIC IRQ 104..271).
+ */
+#define MT6755_GIC_DIST_PHYS		0x10231000
+#define MT6755_INT_POL_PHYS		0x10200620
+#define MT6755_CIRQ_PHYS		0x10204000
+#define MT6755_GIC_DIST_ENABLE_SET	0x100
+#define MT6755_GIC_DIST_ENABLE_CLEAR	0x180
+#define MT6755_GIC_DIST_CONFIG		0xc00
+#define MT6755_GIC_DIST_PENDING		0x200
+#define MT6755_GIC_ENABLE_WORDS		9
+#define MT6755_CIRQ_IRQ_NUM		168
+#define MT6755_CIRQ_WORDS		6
+#define MT6755_CIRQ_TO_IRQ		104
+#define MT6755_CIRQ_STA			0x000
+#define MT6755_CIRQ_ACK			0x040
+#define MT6755_CIRQ_MASK_SET		0x0c0
+#define MT6755_CIRQ_MASK_CLR		0x100
+#define MT6755_CIRQ_SENS_SET		0x180
+#define MT6755_CIRQ_SENS_CLR		0x1c0
+#define MT6755_CIRQ_POL_SET		0x240
+#define MT6755_CIRQ_POL_CLR		0x280
+#define MT6755_CIRQ_CON			0x300
+#define MT6755_CIRQ_CON_EN		BIT(0)
+#define MT6755_CIRQ_CON_EDGE_ONLY	BIT(1)
+#define MT6755_CIRQ_CON_FLUSH		BIT(2)
 
 #define PCM_REG12_EXT_DATA	0x144
 #define PCM_REG13_DATA		0x134
@@ -273,6 +308,10 @@ struct mt6755_spm {
 	struct regmap *spm;
 	void __iomem *ddrphy;
 	void __iomem *pwrap;
+	void __iomem *gic_dist;
+	void __iomem *intpol;
+	void __iomem *cirq;
+	u32 gic_saved[MT6755_GIC_ENABLE_WORDS];
 	struct regmap *infracfg;
 	void __iomem *pcm_mem;
 	phys_addr_t pcm_mem_phys;
@@ -356,6 +395,20 @@ MODULE_PARM_DESC(use_psci, "Use PSCI CPU_SUSPEND instead of raw WFI (default off
 static unsigned int psci_state = 0x00010000;
 module_param(psci_state, uint, 0644);
 MODULE_PARM_DESC(psci_state, "PSCI power state passed to CPU_SUSPEND (default 0x00010000)");
+
+/*
+ * Vendor mt_cpu_dormant() preparation: mask all GIC IRQs except the SPM
+ * wake IRQ and clone the GIC state into SYS_CIRQ.  This happens inside
+ * kick_atomic(), i.e. after pcm_load + PMIC wrap and just before the PCM
+ * kick, so the pwrap IRQ is not masked during the PMIC accesses.
+ */
+static bool vendor_dormant;
+module_param(vendor_dormant, bool, 0644);
+MODULE_PARM_DESC(vendor_dormant, "Arm vendor GIC mask + CIRQ around the PCM kick");
+
+static bool vendor_cirq = true;
+module_param(vendor_cirq, bool, 0644);
+MODULE_PARM_DESC(vendor_cirq, "Clone GIC state into SYS_CIRQ when vendor_dormant is set");
 
 /* Firmware format: u16 words, words*4 bytes of code, 72-byte pcm_desc
  * (size/sess/replace/addr_2nd/reserved + vec0..vec15), then the version. */
@@ -1294,6 +1347,141 @@ static irqreturn_t mt6755_spm_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* ---- vendor CPU-PDN dormant preparation (GIC mask + SYS_CIRQ) ---- */
+
+static inline void mt6755_cirq_write(struct mt6755_spm *spm, u32 off, u32 val)
+{
+	writel(val, spm->cirq + off);
+}
+
+static void mt6755_cirq_set_pol(struct mt6755_spm *spm, u32 cirq, bool neg)
+{
+	u32 off = neg ? MT6755_CIRQ_POL_CLR : MT6755_CIRQ_POL_SET;
+
+	mt6755_cirq_write(spm, off + (cirq / 32) * 4, BIT(cirq % 32));
+}
+
+static void mt6755_cirq_set_sens(struct mt6755_spm *spm, u32 cirq, bool edge)
+{
+	u32 off = edge ? MT6755_CIRQ_SENS_CLR : MT6755_CIRQ_SENS_SET;
+
+	mt6755_cirq_write(spm, off + (cirq / 32) * 4, BIT(cirq % 32));
+}
+
+static void mt6755_cirq_set_mask(struct mt6755_spm *spm, u32 cirq, bool en)
+{
+	u32 off = en ? MT6755_CIRQ_MASK_CLR : MT6755_CIRQ_MASK_SET;
+
+	mt6755_cirq_write(spm, off + (cirq / 32) * 4, BIT(cirq % 32));
+}
+
+static void mt6755_cirq_clone_gic(struct mt6755_spm *spm)
+{
+	u32 cirq, pol = 0, sens = 0, mask = 0;
+
+	if (!spm->cirq || !spm->intpol || !spm->gic_dist)
+		return;
+
+	for (cirq = 0; cirq < MT6755_CIRQ_IRQ_NUM; cirq++) {
+		u32 irq = cirq + MT6755_CIRQ_TO_IRQ;
+
+		if (cirq == 0 || (irq % 32) == 0)
+			pol = readl(spm->intpol + ((irq - 32) / 32) * 4);
+		if (cirq == 0 || (irq % 16) == 0)
+			sens = readl(spm->gic_dist + MT6755_GIC_DIST_CONFIG +
+				     (irq / 16) * 4);
+		if (cirq == 0 || (irq % 32) == 0)
+			mask = readl(spm->gic_dist + MT6755_GIC_DIST_ENABLE_SET +
+				     (irq / 32) * 4);
+
+		mt6755_cirq_set_pol(spm, cirq, !!(pol & BIT((irq - 32) % 32)));
+		mt6755_cirq_set_sens(spm, cirq,
+				     !!(sens & (0x2 << ((irq % 16) * 2))));
+		mt6755_cirq_set_mask(spm, cirq, !!(mask & BIT(irq % 32)));
+	}
+	dsb(sy);
+}
+
+static void mt6755_cirq_ack_all(struct mt6755_spm *spm)
+{
+	u32 i;
+
+	for (i = 0; i < MT6755_CIRQ_WORDS; i++)
+		mt6755_cirq_write(spm, MT6755_CIRQ_ACK + i * 4, 0xffffffff);
+}
+
+static void mt6755_cirq_enable(struct mt6755_spm *spm)
+{
+	u32 v;
+
+	mt6755_cirq_ack_all(spm);
+	v = readl(spm->cirq + MT6755_CIRQ_CON);
+	v |= MT6755_CIRQ_CON_EN | MT6755_CIRQ_CON_EDGE_ONLY;
+	writel(v & 0x7, spm->cirq + MT6755_CIRQ_CON);
+	dsb(sy);
+}
+
+static void mt6755_cirq_disable(struct mt6755_spm *spm)
+{
+	u32 v;
+
+	v = readl(spm->cirq + MT6755_CIRQ_CON);
+	v &= ~MT6755_CIRQ_CON_EN;
+	writel(v & 0x7, spm->cirq + MT6755_CIRQ_CON);
+	dsb(sy);
+}
+
+static void mt6755_cirq_flush(struct mt6755_spm *spm)
+{
+	u32 i, cirq;
+
+	for (i = 0; i < MT6755_CIRQ_WORDS; i++)
+		mt6755_cirq_write(spm, MT6755_CIRQ_MASK_CLR + i * 4, 0xffffffff);
+
+	for (cirq = 0; cirq < MT6755_CIRQ_IRQ_NUM; cirq++) {
+		u32 irq = cirq + MT6755_CIRQ_TO_IRQ;
+
+		if (readl(spm->cirq + MT6755_CIRQ_STA +
+			  (cirq / 32) * 4) & BIT(cirq % 32))
+			writel(BIT(irq % 32),
+			       spm->gic_dist + MT6755_GIC_DIST_PENDING +
+			       (irq / 32) * 4);
+	}
+	mt6755_cirq_ack_all(spm);
+	dsb(sy);
+}
+
+static void mt6755_gic_mask_all_except(struct mt6755_spm *spm, u32 hwirq)
+{
+	u32 i;
+
+	if (!spm->gic_dist || hwirq < 32 ||
+	    hwirq >= 32 + MT6755_GIC_ENABLE_WORDS * 32)
+		return;
+
+	for (i = 0; i < MT6755_GIC_ENABLE_WORDS; i++)
+		spm->gic_saved[i] = readl(spm->gic_dist +
+					  MT6755_GIC_DIST_ENABLE_SET + i * 4);
+	for (i = 0; i < MT6755_GIC_ENABLE_WORDS; i++)
+		writel(0xffffffff, spm->gic_dist +
+		       MT6755_GIC_DIST_ENABLE_CLEAR + i * 4);
+	writel(BIT(hwirq % 32), spm->gic_dist +
+	       MT6755_GIC_DIST_ENABLE_SET + (hwirq / 32) * 4);
+	dsb(sy);
+}
+
+static void mt6755_gic_restore(struct mt6755_spm *spm)
+{
+	u32 i;
+
+	if (!spm->gic_dist)
+		return;
+	for (i = 0; i < MT6755_GIC_ENABLE_WORDS; i++)
+		writel(spm->gic_saved[i], spm->gic_dist +
+		       MT6755_GIC_DIST_ENABLE_SET + i * 4);
+	dsb(sy);
+}
+
 static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 				  u32 seconds)
 {
@@ -1362,6 +1550,26 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 		write_sysreg(vctl | 2, cntv_ctl_el0);
 		isb();
 	}
+	if (vendor_dormant) {
+		struct irq_data *d = spm->irq > 0 ?
+			irq_get_irq_data(spm->irq) : NULL;
+		u32 hwirq = d ? d->hwirq : 0;
+
+		if (spm->gic_dist && hwirq >= 32) {
+			mt6755_gic_mask_all_except(spm, hwirq);
+			if (vendor_cirq && spm->cirq && spm->intpol) {
+				mt6755_cirq_clone_gic(spm);
+				mt6755_cirq_enable(spm);
+			}
+			dev_info(spm->dev,
+				 "suspend: vendor dormant armed (hwirq %u cirq=%d)\n",
+				 hwirq, vendor_cirq && spm->cirq);
+		} else {
+			dev_warn(spm->dev,
+				 "suspend: vendor dormant unavailable (hwirq %u)\n",
+				 hwirq);
+		}
+	}
 	con0 = mt6755_spm_read(spm, PCM_CON0) & ~(IM_KICK | PCM_KICK);
 	dev_info(spm->dev, "suspend: kicking PCM (con0=0x%08x)\n", con0);
 	mt6755_spm_write(spm, PCM_CON0,
@@ -1417,6 +1625,13 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 		write_sysreg(pctl, cntp_ctl_el0);
 		write_sysreg(vctl, cntv_ctl_el0);
 		isb();
+	}
+	if (vendor_dormant) {
+		if (vendor_cirq && spm->cirq) {
+			mt6755_cirq_flush(spm);
+			mt6755_cirq_disable(spm);
+		}
+		mt6755_gic_restore(spm);
 	}
 	local_irq_restore(flags);
 	preempt_enable();
@@ -1680,6 +1895,15 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	}
 	if (!spm->pwrap)
 		dev_warn(&pdev->dev, "pwrap node missing, PMIC wrap off\n");
+
+	/* Vendor dormant: GIC distributor, INT_POL_CTL0 and SYS_CIRQ. */
+	spm->gic_dist = devm_ioremap(&pdev->dev, MT6755_GIC_DIST_PHYS, 0x1000);
+	spm->intpol = devm_ioremap(&pdev->dev, MT6755_INT_POL_PHYS, 0x20);
+	spm->cirq = devm_ioremap(&pdev->dev, MT6755_CIRQ_PHYS, 0x1000);
+	if (!spm->gic_dist || !spm->intpol || !spm->cirq)
+		dev_warn(&pdev->dev,
+			 "vendor dormant mappings incomplete (gic=%d pol=%d cirq=%d)\n",
+			 !!spm->gic_dist, !!spm->intpol, !!spm->cirq);
 
 	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6755-infracfg");
 	if (np) {
