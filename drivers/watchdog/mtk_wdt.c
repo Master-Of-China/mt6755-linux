@@ -270,6 +270,14 @@ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 	reg |= WDT_MODE_KEY;
 	iowrite32(reg, wdt_base + WDT_MODE);
 
+	/*
+	 * Vendor mtk_wd_suspend() also kicks the WDT after disabling it.
+	 * The counter can already be near expiry, and a stale count can
+	 * reset the SoC right after a PCM/CPU-PDN kick even though EN was
+	 * cleared.  Clear it explicitly, like the vendor does.
+	 */
+	mtk_wdt_ping(wdt_dev);
+
 	return 0;
 }
 

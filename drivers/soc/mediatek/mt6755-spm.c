@@ -1259,6 +1259,15 @@ static void mt6755_spm_get_wake_status(struct mt6755_spm *spm,
 
 static void mt6755_spm_clean_after_wakeup(struct mt6755_spm *spm)
 {
+	u32 con1;
+
+	/* Vendor spm_clean_after_wakeup() disables the PCM watchdog here.
+	 * Leaving PCM_WDT_EN set made the SoC reset right after a CPU-PDN
+	 * kick returned (PSCI/PCM had completed). */
+	con1 = mt6755_spm_read(spm, PCM_CON1);
+	mt6755_spm_write(spm, PCM_CON1,
+			 SPM_REGWR_CFG_KEY | (con1 & ~PCM_WDT_EN));
+
 	mt6755_spm_write(spm, SPM_CPU_WAKEUP_EVENT, 0);
 	mt6755_spm_write(spm, SPM_WAKEUP_EVENT_MASK, ~0);
 	mt6755_spm_write(spm, SPM_IRQ_MASK,
@@ -1323,7 +1332,8 @@ static void mt6755_spm_restore_state(struct mt6755_spm *spm,
 	mt6755_spm_write(spm, SPM_IRQ_MASK, st->irq_mask);
 	mt6755_spm_write(spm, PCM_TIMER_VAL, st->pcm_timer_val);
 	mt6755_spm_write(spm, PCM_CON1,
-			 SPM_REGWR_CFG_KEY | (st->pcm_con1 & ~PCM_TIMER_EN));
+			 SPM_REGWR_CFG_KEY |
+			 ((st->pcm_con1 & ~PCM_TIMER_EN) & ~PCM_WDT_EN));
 	mt6755_spm_write(spm, SPM_MAS_PAUSE_MASK_B, st->mas_pause);
 	mt6755_spm_write(spm, SPM_MAS_PAUSE2_MASK_B, st->mas_pause2);
 	mt6755_spm_write(spm, PCM_PWR_IO_EN, st->pcm_pwr_io);
