@@ -163,6 +163,11 @@
 #define MT6351_BUCK_VCORE_CON5		0x060a
 #define MT6351_BUCK_VSRAM_PROC_CON5	0x06aa
 #define MT6351_LDO_VSRAM_PROC_CON0	0x0a5e
+/* Vendor spm_suspend_post_process() PMIC registers. */
+#define MT6351_STRUP_CON4		0x0008
+#define MT6351_STRUP_CON6		0x000c
+#define MT6351_TOP_CKPDN_CON3		0x024c
+#define MT6351_TOP_CKHWEN_CON0		0x0282
 
 #define MT6351_VSRAM_PROC_EN		BIT(1)
 #define MT6351_SRCLKEN_IN2_EN		BIT(3)
@@ -312,6 +317,9 @@ struct mt6755_spm {
 	void __iomem *intpol;
 	void __iomem *cirq;
 	u32 gic_saved[MT6755_GIC_ENABLE_WORDS];
+	u16 pmic_auxadc_ck_pdn_hwen;
+	u16 pmic_efuse_ck_pdn;
+	bool pmic_ck_saved;
 	struct regmap *infracfg;
 	void __iomem *pcm_mem;
 	phys_addr_t pcm_mem_phys;
@@ -638,6 +646,7 @@ static const struct file_operations load_fops = {
 
 /* Provided by mt6755-pmic-access.c (CONFIG_MTK_PMIC_WRAP). */
 extern int mt6755_pmic_read(u16 adr, u16 *val);
+extern int mt6755_pmic_rmw(u16 adr, u16 mask, int shift, u16 val);
 
 static void mt6755_spm_wrap_table_init(struct mt6755_spm *spm)
 {
@@ -1500,6 +1509,7 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	unsigned long flags;
 	u32 con0, pc = 0, r12 = 0;
 	u64 pctl = 0, vctl = 0;
+	u64 cntkctl = 0, ptval = 0, vtval = 0;
 	bool done = false;
 	unsigned int i;
 
@@ -1554,10 +1564,20 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	preempt_disable();
 	local_irq_save(flags);
 	if (mask_timer) {
+		/*
+		 * Vendor mt_save_generic_timer()/stop_generic_timer():
+		 * save CNTKCTL + CNTP/CNTV CTL/TVAL and stop both timers.
+		 * Only masking CTL (the old code) left the tick dead after
+		 * PSCI CPU-SUSPEND: last_tick stopped advancing, so every
+		 * usleep()/pwrap poll and the WDT daemon hung.
+		 */
 		pctl = read_sysreg(cntp_ctl_el0);
 		vctl = read_sysreg(cntv_ctl_el0);
-		write_sysreg(pctl | 2, cntp_ctl_el0);
-		write_sysreg(vctl | 2, cntv_ctl_el0);
+		cntkctl = read_sysreg(cntkctl_el1);
+		ptval = read_sysreg(cntp_tval_el0);
+		vtval = read_sysreg(cntv_tval_el0);
+		write_sysreg(pctl & ~1, cntp_ctl_el0);
+		write_sysreg(vctl & ~1, cntv_ctl_el0);
 		isb();
 	}
 	if (vendor_dormant) {
@@ -1632,8 +1652,12 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	mt6755_spm_get_wake_status(spm, &spm->wake);
 	mt6755_spm_clean_after_wakeup(spm);
 	if (mask_timer) {
+		/* Vendor mt_restore_generic_timer(): re-arm both timers. */
+		write_sysreg(cntkctl, cntkctl_el1);
 		write_sysreg(pctl, cntp_ctl_el0);
+		write_sysreg(ptval, cntp_tval_el0);
 		write_sysreg(vctl, cntv_ctl_el0);
+		write_sysreg(vtval, cntv_tval_el0);
 		isb();
 	}
 	if (vendor_dormant) {
@@ -1664,6 +1688,47 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	return 0;
 }
 
+/*
+ * Vendor __spm_backup_pmic_ck_pdn() / __spm_restore_pmic_ck_pdn() and
+ * __spm_pmic_pg_force_off(): the PCM changes the AUXADC/EFUSE clock
+ * power-down bits and PMIC power-gate force bits.  The vendor restores
+ * them in spm_suspend_post_process(); without this the battery/AUXADC
+ * poll can hang after a CPU-PDN kick and the PMIC can reset the SoC.
+ */
+static void mt6755_spm_pmic_pre(struct mt6755_spm *spm)
+{
+	u16 v;
+
+	if (!spm->pwrap)
+		return;
+
+	spm->pmic_ck_saved = false;
+	if (!mt6755_pmic_read(MT6351_TOP_CKHWEN_CON0, &v)) {
+		spm->pmic_auxadc_ck_pdn_hwen = (v >> 3) & 1;
+		spm->pmic_ck_saved = true;
+	}
+	mt6755_pmic_rmw(MT6351_TOP_CKHWEN_CON0, 1, 3, 0);
+
+	if (!mt6755_pmic_read(MT6351_TOP_CKPDN_CON3, &v))
+		spm->pmic_efuse_ck_pdn = (v >> 2) & 1;
+	mt6755_pmic_rmw(MT6351_TOP_CKPDN_CON3, 1, 2, 1);
+}
+
+static void mt6755_spm_pmic_post(struct mt6755_spm *spm)
+{
+	if (!spm->pwrap)
+		return;
+
+	if (spm->pmic_ck_saved) {
+		mt6755_pmic_rmw(MT6351_TOP_CKHWEN_CON0, 1, 3,
+				spm->pmic_auxadc_ck_pdn_hwen);
+		mt6755_pmic_rmw(MT6351_TOP_CKPDN_CON3, 1, 2,
+				spm->pmic_efuse_ck_pdn);
+	}
+	mt6755_pmic_rmw(MT6351_STRUP_CON4, 1, 15, 0);
+	mt6755_pmic_rmw(MT6351_STRUP_CON6, 1, 9, 0);
+}
+
 static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
 				    u32 seconds)
 {
@@ -1682,6 +1747,7 @@ static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
 	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
 	if (ret)
 		return ret;
+	mt6755_spm_pmic_pre(spm);
 	ret = mt6755_spm_wrap_suspend_pre(spm);
 	if (ret)
 		return ret;
@@ -1690,6 +1756,7 @@ static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
 	if (pause_wdt)
 		mtk_wdt_suspend_notify();
 	ret = mt6755_spm_kick_atomic(spm, timer_only, seconds);
+	mt6755_spm_pmic_post(spm);
 	if (pause_wdt)
 		mtk_wdt_resume_notify();
 	return ret;
