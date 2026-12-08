@@ -398,6 +398,17 @@ module_param(s2idle_cpu_pdn, bool, 0644);
 MODULE_PARM_DESC(s2idle_cpu_pdn,
 		 "Offline CPU1-7 and run CPU+INFRA PDN from s2idle (default off)");
 
+/*
+ * Chunked sleep: exit the s2idle loop as soon as the one-shot PCM kick
+ * returns, instead of idling until an RTC/EINT.  A userspace loop can
+ * then re-enter s2idle immediately.  This keeps every PCM kick shorter
+ * than the WDT timeout, so the WDT can stay enabled for long idle.
+ */
+static bool s2idle_chunked;
+module_param(s2idle_chunked, bool, 0644);
+MODULE_PARM_DESC(s2idle_chunked,
+		 "Exit the s2idle loop after each PCM kick (default off)");
+
 static unsigned int s2idle_timer = 5;
 module_param(s2idle_timer, uint, 0644);
 MODULE_PARM_DESC(s2idle_timer, "PCM timer fallback used by the s2idle kick (default 5 s)");
@@ -2048,7 +2059,19 @@ static void mt6755_spm_s2idle_end(void)
 	s2idle_prepared = false;
 }
 
+static bool mt6755_spm_s2idle_wake(void)
+{
+	/*
+	 * The one-shot kick has already returned (prepare_late blocks until
+	 * the PCM timer or an EINT).  In chunked mode leave the s2idle loop
+	 * now so userspace can decide whether to re-enter; otherwise let
+	 * the loop wait for the real wake event (RTC, power key, ...).
+	 */
+	return s2idle_chunked && s2idle_cpu_pdn;
+}
+
 static const struct platform_s2idle_ops mt6755_spm_s2idle_ops = {
+	.wake = mt6755_spm_s2idle_wake,
 	.prepare_late = mt6755_spm_s2idle_prepare_late,
 	.restore = mt6755_spm_s2idle_restore,
 	.end = mt6755_spm_s2idle_end,
