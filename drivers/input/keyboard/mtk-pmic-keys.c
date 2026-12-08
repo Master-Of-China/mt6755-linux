@@ -91,6 +91,24 @@ static const struct mtk_pmic_regs mt6331_regs = {
 	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
 };
 
+/*
+ * MT6351: TOPSTATUS bits 1/2 are the debounced PWRKEY/HOMEKEY state.  The
+ * interrupt enable for hwirq 0/1 is INT_CON0 bit 0/1, and the long-press
+ * reset bits are the same as MT6331 (bit 9/8 of TOP_RST_MISC).
+ */
+static const struct mtk_pmic_regs mt6351_regs = {
+	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6351_TOPSTATUS, 0x2,
+				   MT6351_INT_CON0, 0x1,
+				   MTK_PMIC_MT6331_PWRKEY_RST),
+	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6351_TOPSTATUS, 0x4,
+				   MT6351_INT_CON0, 0x2,
+				   MTK_PMIC_MT6331_HOMEKEY_RST),
+	.pmic_rst_reg = MT6351_TOP_RST_MISC,
+	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+};
+
 static const struct mtk_pmic_regs mt6357_regs = {
 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
@@ -291,6 +309,9 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 		.compatible = "mediatek,mt6331-keys",
 		.data = &mt6331_regs,
 	}, {
+		.compatible = "mediatek,mt6351-keys",
+		.data = &mt6351_regs,
+	}, {
 		.compatible = "mediatek,mt6357-keys",
 		.data = &mt6357_regs,
 	}, {
@@ -353,7 +374,8 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 			return keys->keys[index].irq;
 		}
 
-		if (of_device_is_compatible(node, "mediatek,mt6358-keys")) {
+		if (of_device_is_compatible(node, "mediatek,mt6358-keys") ||
+		    of_device_is_compatible(node, "mediatek,mt6351-keys")) {
 			keys->keys[index].irq_r = platform_get_irq_byname(pdev,
 									  irqnames_r[index]);
 

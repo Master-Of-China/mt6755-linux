@@ -365,4 +365,8 @@
 #define MT6351_IRQ_NR			64
 #define MT6351_IRQ_RTC			9
 
+/* MT6351 keys: debounced state and long-press reset. */
+#define MT6351_TOPSTATUS		0x0220
+#define MT6351_TOP_RST_MISC		0x02B6
+
 #endif /* __MFD_MT6397_REGISTERS_H__ */

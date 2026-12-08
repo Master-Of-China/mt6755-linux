@@ -81,6 +81,16 @@ static unsigned int poll_ms = 20;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "polling interval in ms (default 20)");
 
+/*
+ * POWER/HOME can be handled by the mainline mtk-pmic-keys driver (PMIC
+ * PWRKEY IRQs, needed for suspend wake).  When that driver owns them,
+ * set poll_power=0 so this driver only reports volume keys and does not
+ * duplicate KEY_POWER events.
+ */
+static bool poll_power = true;
+module_param(poll_power, bool, 0644);
+MODULE_PARM_DESC(poll_power, "Poll POWER/HOME via PMIC TOPSTATUS (default on)");
+
 static int vol_down_bit = 0;
 module_param(vol_down_bit, int, 0644);
 MODULE_PARM_DESC(vol_down_bit, "KP_MEM1 bit for KEY_VOLUMEDOWN (default 0)");
@@ -117,8 +127,10 @@ static void mt6755_keys_poll(struct work_struct *work)
 
 	if (k->regmap && regmap_read(k->regmap, MT6351_TOPSTATUS, &top) == 0) {
 		k->topstatus = top;
-		update_key(k, KEY_IDX_POWER, !(top & BIT(PWRKEY_DEB_BIT)));
-		update_key(k, KEY_IDX_HOME, !(top & BIT(HOMEKEY_DEB_BIT)));
+		if (poll_power) {
+			update_key(k, KEY_IDX_POWER, !(top & BIT(PWRKEY_DEB_BIT)));
+			update_key(k, KEY_IDX_HOME, !(top & BIT(HOMEKEY_DEB_BIT)));
+		}
 	}
 
 	if (k->kp_base) {

@@ -2,6 +2,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/power/mt6755-power.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
@@ -75,6 +76,23 @@
 &pmic {
 	mt6351_sound: mt6351-sound {
 		compatible = "mediatek,mt6351-sound";
+	};
+
+	/* POWER/HOME are on the MT6351 and are also the suspend wake
+	 * source.  The PMIC IRQ domain (EINT 150) is a wake source via
+	 * mt6397_irq_pm_notifier(); the PWRKEY virq must be marked
+	 * wakeup-source so its bit stays in the PMIC wake mask. */
+	pmic_keys: keys {
+		compatible = "mediatek,mt6351-keys";
+
+		powerkey {
+			linux,keycodes = <KEY_POWER>;
+			wakeup-source;
+		};
+
+		homekey {
+			linux,keycodes = <KEY_HOME>;
+		};
 	};
 };
 
