@@ -37,6 +37,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/syscore_ops.h>
 #include <linux/workqueue.h>
 #include <asm/barrier.h>
 #include <asm/sysreg.h>
@@ -287,6 +288,8 @@ struct mt6755_spm {
 	struct mt6755_pcm_info pcm[ARRAY_SIZE(mt6755_pcm_fw)];
 };
 
+static struct mt6755_spm *mt6755_spm_global;
+
 static bool allow_pcm;
 module_param(allow_pcm, bool, 0644);
 MODULE_PARM_DESC(allow_pcm, "Allow SPM PCM register writes (reset+fetch); default off");
@@ -315,6 +318,14 @@ MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default:
 static unsigned int suspend_timer = 2;
 module_param(suspend_timer, uint, 0644);
 MODULE_PARM_DESC(suspend_timer, "PCM timer wake in seconds for the suspend test (default 2)");
+
+static bool s2idle_kick;
+module_param(s2idle_kick, bool, 0644);
+MODULE_PARM_DESC(s2idle_kick, "Run the SPM kick from the s2idle syscore phase (default off)");
+
+static unsigned int s2idle_timer = 5;
+module_param(s2idle_timer, uint, 0644);
+MODULE_PARM_DESC(s2idle_timer, "PCM timer fallback used by the s2idle kick (default 5 s)");
 
 static bool mask_timer = true;
 module_param(mask_timer, bool, 0644);
@@ -1281,7 +1292,8 @@ static irqreturn_t mt6755_spm_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
+static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
+				  u32 seconds)
 {
 	struct mt6755_pwr_ctrl c = mt6755_suspend_ctrl;
 	struct mt6755_spm_state saved;
@@ -1290,17 +1302,9 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	u64 pctl = 0, vctl = 0;
 	bool done = false;
 	unsigned int i;
-	int ret;
 
-	if (!allow_suspend)
-		return -EPERM;
-	if (!spm->pwrap)
+	if (!spm->pwrap || spm->irq <= 0)
 		return -ENODEV;
-	if (spm->irq <= 0)
-		return -ENODEV;
-	if (!allow_smp && num_online_cpus() > 1)
-		return dev_err_probe(spm->dev, -EBUSY,
-				     "refusing to kick with secondary CPUs online (offline them or set allow_smp=1)");
 
 	if (seconds == 0)
 		seconds = 1;
@@ -1317,16 +1321,7 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 		(WAKE_SRC_PCM_TIMER | WAKE_SRC_EINT | WAKE_SRC_EINT_SECURE) :
 		WAKE_SRC_FOR_SUSPEND;
 
-	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
-	if (ret)
-		return ret;
-
-	ret = mt6755_spm_wrap_suspend_pre(spm);
-	if (ret)
-		return ret;
-	dev_info(spm->dev, "suspend: PMIC wrap phase set\n");
 	mt6755_spm_save_state(spm, &saved);
-
 	mt6755_spm_set_power_control(spm, &c);
 	mt6755_spm_set_wakeup_event(spm, &c);
 	dev_info(spm->dev,
@@ -1355,10 +1350,6 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	 * The PCM runs while this CPU sits in WFI.  Keep IRQs and preemption
 	 * off so no handler touches PMIC/DRAM before the PCM has returned.
 	 */
-	/* The userspace watchdog daemon cannot ping during the WFI. */
-	if (pause_wdt)
-		mtk_wdt_suspend_notify();
-	/* The SPM wake line must be enabled at the GIC or WFI never returns. */
 	enable_irq(spm->irq);
 	preempt_disable();
 	local_irq_save(flags);
@@ -1415,13 +1406,11 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 	}
 	local_irq_restore(flags);
 	preempt_enable();
-	disable_irq(spm->irq);
+	disable_irq_nosync(spm->irq);
 
 	mt6755_spm_restore_state(spm, &saved);
 	mt6755_spm_restore_infra(spm);
 	mt6755_spm_wrap_suspend_post(spm);
-	if (pause_wdt)
-		mtk_wdt_resume_notify();
 
 	if (!done) {
 		dev_err(spm->dev, "PCM did not return within %us\n",
@@ -1435,6 +1424,100 @@ static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
 		 spm->wake.raw_ext_sta, spm->wake.timer_out, spm->wake.isr);
 	return 0;
 }
+
+static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
+{
+	int ret;
+
+	if (!allow_suspend)
+		return -EPERM;
+	if (!spm->pwrap)
+		return -ENODEV;
+	if (spm->irq <= 0)
+		return -ENODEV;
+	if (!allow_smp && num_online_cpus() > 1)
+		return dev_err_probe(spm->dev, -EBUSY,
+				     "refusing to kick with secondary CPUs online (offline them or set allow_smp=1)");
+
+	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
+	if (ret)
+		return ret;
+	ret = mt6755_spm_wrap_suspend_pre(spm);
+	if (ret)
+		return ret;
+	dev_info(spm->dev, "suspend: PMIC wrap phase set\n");
+
+	if (pause_wdt)
+		mtk_wdt_suspend_notify();
+	ret = mt6755_spm_kick_atomic(spm, timer_only, seconds);
+	if (pause_wdt)
+		mtk_wdt_resume_notify();
+	return ret;
+}
+
+/* ---- step 1: run the kick from the s2idle syscore phase ---- */
+
+static bool s2idle_prepared;
+
+static int mt6755_spm_prepare(struct device *dev)
+{
+	struct mt6755_spm *spm = dev_get_drvdata(dev);
+	int ret;
+
+	if (!s2idle_kick)
+		return 0;
+	if (!allow_suspend)
+		return -EPERM;
+	if (!spm->pwrap || spm->irq <= 0)
+		return -ENODEV;
+
+	ret = mt6755_spm_pcm_load(spm, "pcm_suspend.bin");
+	if (ret)
+		return ret;
+	ret = mt6755_spm_wrap_suspend_pre(spm);
+	if (ret)
+		return ret;
+
+	s2idle_prepared = true;
+	dev_info(spm->dev, "s2idle prepare: PCM loaded, wrap SUSPEND\n");
+	return 0;
+}
+
+static void mt6755_spm_complete(struct device *dev)
+{
+	struct mt6755_spm *spm = dev_get_drvdata(dev);
+
+	if (!s2idle_kick)
+		return;
+	s2idle_prepared = false;
+	if (spm->pwrap)
+		mt6755_spm_wrap_suspend_post(spm);
+}
+
+static int mt6755_spm_syscore_suspend(void)
+{
+	if (!s2idle_kick || !s2idle_prepared || !mt6755_spm_global)
+		return 0;
+
+	/*
+	 * mtk_wdt's device-suspend callback stopped the watchdog.  Restart
+	 * it for the WFI: if the PCM never returns, the 20 s hardware
+	 * watchdog resets the phone even when nobody can press the button.
+	 */
+	mtk_wdt_resume_notify();
+	mt6755_spm_kick_atomic(mt6755_spm_global, false, s2idle_timer);
+	return 0;
+}
+
+static void mt6755_spm_syscore_resume(void)
+{
+	s2idle_prepared = false;
+}
+
+static struct syscore_ops mt6755_spm_syscore_ops = {
+	.suspend = mt6755_spm_syscore_suspend,
+	.resume = mt6755_spm_syscore_resume,
+};
 
 static int wake_show(struct seq_file *s, void *unused)
 {
@@ -1616,6 +1699,8 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	debugfs_create_file("suspend", 0200, spm->root, spm, &suspend_fops);
 
 	platform_set_drvdata(pdev, spm);
+	mt6755_spm_global = spm;
+	register_syscore_ops(&mt6755_spm_syscore_ops);
 	dev_info(&pdev->dev, "SPM/PCM ready (step 2, suspend gated by allow_suspend)\n");
 	return 0;
 }
@@ -1626,6 +1711,8 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 	unsigned int i;
 
 	cancel_delayed_work_sync(&spm->load_work);
+	unregister_syscore_ops(&mt6755_spm_syscore_ops);
+	mt6755_spm_global = NULL;
 	debugfs_remove_recursive(spm->root);
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++) {
 		struct mt6755_pcm_info *p = &spm->pcm[i];
@@ -1651,12 +1738,18 @@ static const struct of_device_id mt6755_spm_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6755_spm_of_match);
 
+static const struct dev_pm_ops mt6755_spm_pm_ops = {
+	.prepare = mt6755_spm_prepare,
+	.complete = mt6755_spm_complete,
+};
+
 static struct platform_driver mt6755_spm_driver = {
 	.probe = mt6755_spm_probe,
 	.remove = mt6755_spm_remove,
 	.driver = {
 		.name = "mt6755-spm",
 		.of_match_table = mt6755_spm_of_match,
+		.pm = &mt6755_spm_pm_ops,
 	},
 };
 module_platform_driver(mt6755_spm_driver);
