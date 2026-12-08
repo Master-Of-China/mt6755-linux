@@ -37,6 +37,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <linux/workqueue.h>
 #include <asm/barrier.h>
@@ -1425,7 +1426,8 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	return 0;
 }
 
-static int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only, u32 seconds)
+static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
+				    u32 seconds)
 {
 	int ret;
 
@@ -1518,6 +1520,40 @@ static struct syscore_ops mt6755_spm_syscore_ops = {
 	.suspend = mt6755_spm_syscore_suspend,
 	.resume = mt6755_spm_syscore_resume,
 };
+/*
+ * s2idle does not call syscore_suspend(); the platform_s2idle_ops hooks
+ * are the place to run the kick after all devices reached noirq suspend
+ * and before the idle loop.
+ */
+static int mt6755_spm_s2idle_prepare_late(void)
+{
+	if (!s2idle_kick || !s2idle_prepared || !mt6755_spm_global)
+		return 0;
+
+	/* mtk_wdt's device-suspend callback stopped it; restart for the WFI. */
+	mtk_wdt_resume_notify();
+	mt6755_spm_kick_atomic(mt6755_spm_global, false, s2idle_timer);
+	return 0;
+}
+
+static void mt6755_spm_s2idle_restore(void)
+{
+	s2idle_prepared = false;
+	if (mt6755_spm_global && mt6755_spm_global->pwrap)
+		mt6755_spm_wrap_suspend_post(mt6755_spm_global);
+}
+
+static void mt6755_spm_s2idle_end(void)
+{
+	s2idle_prepared = false;
+}
+
+static const struct platform_s2idle_ops mt6755_spm_s2idle_ops = {
+	.prepare_late = mt6755_spm_s2idle_prepare_late,
+	.restore = mt6755_spm_s2idle_restore,
+	.end = mt6755_spm_s2idle_end,
+};
+
 
 static int wake_show(struct seq_file *s, void *unused)
 {
@@ -1701,6 +1737,7 @@ static int mt6755_spm_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, spm);
 	mt6755_spm_global = spm;
 	register_syscore_ops(&mt6755_spm_syscore_ops);
+	s2idle_set_ops(&mt6755_spm_s2idle_ops);
 	dev_info(&pdev->dev, "SPM/PCM ready (step 2, suspend gated by allow_suspend)\n");
 	return 0;
 }
@@ -1712,6 +1749,7 @@ static int mt6755_spm_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&spm->load_work);
 	unregister_syscore_ops(&mt6755_spm_syscore_ops);
+	s2idle_set_ops(NULL);
 	mt6755_spm_global = NULL;
 	debugfs_remove_recursive(spm->root);
 	for (i = 0; i < ARRAY_SIZE(spm->pcm); i++) {
