@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 
@@ -134,6 +135,7 @@ static const struct mtk_mmsys_driver_data mt6755_mmsys_driver_data = {
 	.num_routes = ARRAY_SIZE(mt6755_mmsys_routing_table),
 	.sw0_rst_offset = MT8183_MMSYS_SW0_RST_B,	/* 0x140, same layout as mt8173/mt6795 (two 32-bit registers) */
 	.num_resets = 64,
+	.has_disp_power = true,
 };
 
 struct mtk_mmsys {
@@ -144,7 +146,28 @@ struct mtk_mmsys {
 	spinlock_t lock; /* protects mmsys_sw_rst_b reg */
 	struct reset_controller_dev rcdev;
 	struct cmdq_client_reg cmdq_base;
+	bool rpm_enabled;
+	u32 saved_cg0;
+	u32 saved_cg1;
 };
+
+/*
+ * The MT6755 DIS MTCMOS domain resets the whole MMSYS register block when it
+ * is powered off.  The mainline tree has no MT6755 display clock driver yet,
+ * so the DISP clock gates are never programmed by the DRM clock ops.  The
+ * mainline primary path uses OVL0(10) RDMA0(12) COLOR0(15) CCORR(16)
+ * AAL(17) GAMMA(18) DITHER(19) OVL0_MOUT(25) and DSI engine(0)/digital(1),
+ * but the reset value of the other gates is unknown.  Snapshot the complete
+ * gate state before power-off and restore it exactly afterwards.
+ */
+#define MTK_MMSYS_DISP_CG_CON0		0x100
+#define MTK_MMSYS_DISP_CG_SET0		0x104
+#define MTK_MMSYS_DISP_CG_CLR0		0x108
+#define MTK_MMSYS_DISP_CG_CON1		0x110
+#define MTK_MMSYS_DISP_CG_SET1		0x114
+#define MTK_MMSYS_DISP_CG_CLR1		0x118
+#define MTK_MMSYS_DISP_CG0_MASK		0xffffffff
+#define MTK_MMSYS_DISP_CG1_MASK		0x0000003f
 
 static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask, u32 val,
 				  struct cmdq_pkt *cmdq_pkt)
@@ -356,6 +379,103 @@ static const struct reset_control_ops mtk_mmsys_reset_ops = {
 	.reset = mtk_mmsys_reset,
 };
 
+static int mtk_mmsys_runtime_suspend(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (!mmsys)
+		return 0;
+
+	/*
+	 * The DISP clock gate offsets below are MT6755-specific.  Other SoCs
+	 * keep their clock tree under the clock driver and never get here
+	 * because mtk_mmsys_rpm_enable() is a no-op for them.
+	 */
+	if (!mmsys->data->has_disp_power)
+		return 0;
+
+	/*
+	 * Called by genpd before the DIS domain is actually powered off.
+	 * All display engines have been stopped and the panel/DSI have been
+	 * shut down by DRM by now.
+	 *
+	 * Do NOT gate the DISP clock tree here: the genpd ->power_off
+	 * callback (scpsys_power_off) asserts the TOPAXI bus protection only
+	 * after this hook returns, and the vendor order is bus-protect first,
+	 * clocks second.  Clock gating is handled by the explicit debugfs
+	 * module until a proper MT6755 clock driver exists.  We only snapshot
+	 * the working gate state so it can be restored after power-on.
+	 */
+	mmsys->saved_cg0 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON0);
+	mmsys->saved_cg1 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON1);
+
+	return 0;
+}
+
+static int mtk_mmsys_runtime_resume(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	u32 c0, c1;
+
+	if (!mmsys)
+		return 0;
+
+	if (!mmsys->data->has_disp_power)
+		return 0;
+
+	/*
+	 * Called by genpd after the DIS domain has been powered back on.
+	 * The register block lost its state, so put the DISP clock gates back
+	 * exactly as they were when the display was still working.
+	 */
+	c0 = mmsys->saved_cg0 & MTK_MMSYS_DISP_CG0_MASK;
+	c1 = mmsys->saved_cg1 & MTK_MMSYS_DISP_CG1_MASK;
+
+	writel(c0, mmsys->regs + MTK_MMSYS_DISP_CG_SET0);
+	writel(~c0 & MTK_MMSYS_DISP_CG0_MASK,
+	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR0);
+	writel(c1, mmsys->regs + MTK_MMSYS_DISP_CG_SET1);
+	writel(~c1 & MTK_MMSYS_DISP_CG1_MASK,
+	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR1);
+
+	return 0;
+}
+
+static const struct dev_pm_ops mtk_mmsys_pm_ops = {
+	.runtime_suspend = mtk_mmsys_runtime_suspend,
+	.runtime_resume = mtk_mmsys_runtime_resume,
+};
+
+/*
+ * Runtime PM must not be enabled at probe time: doing that lets genpd power
+ * the DIS domain off before mtk-drm has bound and before the bootloader
+ * display pipeline has been stopped (bus hang).  The first CRTC enable calls
+ * this helper while the DRM device already holds a runtime-PM reference on
+ * its parent (this device), so the domain stays on until the CRTC is disabled
+ * and the DRM device drops that reference.
+ */
+void mtk_mmsys_rpm_enable(struct device *dev)
+{
+	struct mtk_mmsys *mmsys;
+
+	if (!dev)
+		return;
+
+	mmsys = dev_get_drvdata(dev);
+	if (!mmsys || mmsys->rpm_enabled || !mmsys->data->has_disp_power)
+		return;
+
+	/* Start with a valid snapshot in case the first runtime suspend is
+	 * not preceded by a normal display-off sequence. */
+	mmsys->saved_cg0 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON0);
+	mmsys->saved_cg1 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON1);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	mmsys->rpm_enabled = true;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_rpm_enable);
+
 static int mtk_mmsys_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -423,6 +543,11 @@ static int mtk_mmsys_remove(struct platform_device *pdev)
 {
 	struct mtk_mmsys *mmsys = platform_get_drvdata(pdev);
 
+	if (mmsys->rpm_enabled) {
+		pm_runtime_disable(&pdev->dev);
+		mmsys->rpm_enabled = false;
+	}
+
 	platform_device_unregister(mmsys->drm_pdev);
 	platform_device_unregister(mmsys->clks_pdev);
 
@@ -457,6 +582,7 @@ static struct platform_driver mtk_mmsys_drv = {
 	.driver = {
 		.name = "mtk-mmsys",
 		.of_match_table = of_match_mtk_mmsys,
+		.pm = &mtk_mmsys_pm_ops,
 	},
 	.probe = mtk_mmsys_probe,
 	.remove = mtk_mmsys_remove,
