@@ -162,6 +162,7 @@ struct md1_loader {
 	void *virt;
 	bool loaded;
 	bool from_cma;
+	const char *source;
 };
 
 static struct md1_loader md1_loader;
@@ -568,6 +569,83 @@ static ssize_t md_regs_show(struct kobject *kobj, struct kobj_attribute *attr,
 	return len;
 }
 
+/* Takes ownership of the node reference. */
+static bool md1_map_reserved(struct device_node *np)
+{
+	struct reserved_mem *rm;
+	char name[64] = "?";
+
+	if (!np)
+		return false;
+
+	strscpy(name, np->full_name, sizeof(name));
+	rm = of_reserved_mem_lookup(np);
+	of_node_put(np);
+	if (!rm || !rm->size) {
+		pr_info("md1_image: %s is not a reserved-memory region\n", name);
+		return false;
+	}
+
+	/* no-map region: map it uncached, the modem sees the same memory. */
+	md1_loader.virt = memremap(rm->base, rm->size, MEMREMAP_WC);
+	if (!md1_loader.virt) {
+		pr_warn("md1_image: cannot map %s at 0x%llx size 0x%zx\n",
+			name, (unsigned long long)rm->base, (size_t)rm->size);
+		return false;
+	}
+
+	md1_loader.base = rm->base;
+	md1_loader.size = rm->size;
+	md1_loader.source = "reserved";
+	pr_info("md1_image: using %s at 0x%llx size 0x%zx\n", name,
+		(unsigned long long)rm->base, (size_t)rm->size);
+	return true;
+}
+
+static void md1_map_memory(void)
+{
+	struct device_node *np, *ldr;
+
+	/* 1. The flashed DTB has no consumer node, but it does have
+	 *    /reserved-memory/ccci-md1, and the kernel already reserved it. */
+	np = of_find_node_by_path("/reserved-memory/ccci-md1");
+	if (md1_map_reserved(np))
+		return;
+
+	/* 2. Preferred: the loader node's memory-region phandle. */
+	ldr = of_find_compatible_node(NULL, NULL, "mediatek,mt6755-md1-loader");
+	if (ldr) {
+		np = of_parse_phandle(ldr, "memory-region", 0);
+		of_node_put(ldr);
+		if (md1_map_reserved(np))
+			return;
+	}
+
+	/* 3. Last resort: CMA. */
+	md1_dma_pdev = platform_device_alloc("md1-image-dma", -1);
+	if (!md1_dma_pdev)
+		return;
+	md1_dma_pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
+	md1_dma_pdev->dev.dma_mask = &md1_dma_pdev->dev.coherent_dma_mask;
+	if (platform_device_add(md1_dma_pdev)) {
+		platform_device_put(md1_dma_pdev);
+		md1_dma_pdev = NULL;
+		return;
+	}
+	md1_loader.virt = dma_alloc_coherent(&md1_dma_pdev->dev, MD1_CMA_SIZE,
+					     &md1_loader.dma_handle, GFP_KERNEL);
+	if (md1_loader.virt) {
+		md1_loader.base = md1_loader.dma_handle;
+		md1_loader.size = MD1_CMA_SIZE;
+		md1_loader.from_cma = true;
+		md1_loader.source = "cma";
+		pr_info("md1_image: CMA fallback at 0x%llx size 0x%x\n",
+			(unsigned long long)md1_loader.base, MD1_CMA_SIZE);
+	} else {
+		pr_warn("md1_image: no MD1 memory available\n");
+	}
+}
+
 static ssize_t info_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	struct md1_image_info *info = container_of(attr, struct md1_image_info, attr);
@@ -611,6 +689,82 @@ static ssize_t resv_size_show(struct kobject *kobj, struct kobj_attribute *attr,
 	return sysfs_emit(buf, "0x%zx\n", md1_loader.size);
 }
 
+static ssize_t source_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	return sysfs_emit(buf, "%s\n", md1_loader.source ?: "none");
+}
+
+/* Read-only view of the MD memory-remap state.
+ * enable_4G() is (INFRA_AO+0xf00 bit13) && (PERISYS+0x208 bit15); it selects
+ * whether ccci_set_mem_remap() subtracts KERN_EMI_BASE from the target. */
+static ssize_t remap_show(struct kobject *kobj, struct kobj_attribute *attr,
+			  char *buf)
+{
+	void __iomem *infra, *peri;
+	int len = 0;
+	u32 v;
+
+	infra = ioremap(0x10001000, 0x1000);
+	peri = ioremap(0x10003000, 0x1000);
+	if (!infra)
+		return -ENOMEM;
+
+	v = readl(infra + 0xf00);
+	len += sysfs_emit_at(buf, len, "INFRA_4G_0xf00=0x%08x bit13=%u\n",
+			     v, !!(v & (1 << 13)));
+	if (peri) {
+		v = readl(peri + 0x208);
+		len += sysfs_emit_at(buf, len, "PERI_4G_0x208=0x%08x bit15=%u\n",
+				     v, !!(v & (1 << 15)));
+		iounmap(peri);
+	} else {
+		len += sysfs_emit_at(buf, len, "PERI_4G_0x208=MAP_FAIL\n");
+	}
+	len += sysfs_emit_at(buf, len, "MD1_BANK0_MAP0=0x%08x MAP1=0x%08x\n",
+			     readl(infra + 0x300), readl(infra + 0x304));
+	len += sysfs_emit_at(buf, len, "MD1_BANK4_MAP0=0x%08x MAP1=0x%08x\n",
+			     readl(infra + 0x310), readl(infra + 0x314));
+	len += sysfs_emit_at(buf, len, "MD_SRCCLKENA_0xf0c=0x%08x\n",
+			     readl(infra + 0xf0c));
+	iounmap(infra);
+	return len;
+}
+
+static phys_addr_t md1_peek_addr = ~0ULL;
+
+static ssize_t peek_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	void __iomem *p;
+	int len = 0;
+	int i;
+
+	if (md1_peek_addr == ~0ULL)
+		return sysfs_emit(buf, "no address set\n");
+
+	p = memremap(md1_peek_addr, 64, MEMREMAP_WB);
+	if (!p)
+		return -ENOMEM;
+	for (i = 0; i < 16; i++) {
+		if (i && !(i % 4))
+			len += sysfs_emit_at(buf, len, "\n");
+		len += sysfs_emit_at(buf, len, " %08x", readl(p + i * 4));
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	memunmap(p);
+	return len;
+}
+
+static ssize_t peek_store(struct kobject *kobj, struct kobj_attribute *attr,
+			  const char *buf, size_t count)
+{
+	int ret;
+
+	ret = kstrtoull(buf, 0, (unsigned long long *)&md1_peek_addr);
+	return ret ? ret : count;
+}
+
 static ssize_t loaded_show(struct kobject *kobj, struct kobj_attribute *attr,
 			   char *buf)
 {
@@ -632,6 +786,9 @@ static ssize_t load_store(struct kobject *kobj, struct kobj_attribute *attr,
 static struct kobj_attribute parse_attr = __ATTR_WO(parse);
 static struct kobj_attribute resv_base_attr = __ATTR_RO(resv_base);
 static struct kobj_attribute resv_size_attr = __ATTR_RO(resv_size);
+static struct kobj_attribute source_attr = __ATTR_RO(source);
+static struct kobj_attribute remap_attr = __ATTR_RO(remap);
+static struct kobj_attribute peek_attr = __ATTR_RW(peek);
 static struct kobj_attribute loaded_attr = __ATTR_RO(loaded);
 static struct kobj_attribute load_attr = __ATTR_WO(load);
 static struct kobj_attribute pmic_status_attr = __ATTR_RO(pmic_status);
@@ -647,6 +804,9 @@ static struct attribute *md1_attrs[] = {
 	&parse_attr.attr,
 	&resv_base_attr.attr,
 	&resv_size_attr.attr,
+	&source_attr.attr,
+	&remap_attr.attr,
+	&peek_attr.attr,
 	&loaded_attr.attr,
 	&load_attr.attr,
 	&pmic_status_attr.attr,
@@ -666,59 +826,7 @@ static int __init md1_image_init(void)
 	md1_images[2].attr = (struct kobj_attribute)__ATTR(md1arm7, 0444, info_show, NULL);
 	md1_images[3].attr = (struct kobj_attribute)__ATTR(md3rom, 0444, info_show, NULL);
 
-	{
-		struct device_node *np, *rm_np;
-		struct reserved_mem *rm;
-
-		np = of_find_compatible_node(NULL, NULL,
-					     "mediatek,mt6755-md1-loader");
-		if (np) {
-			rm_np = of_parse_phandle(np, "memory-region", 0);
-			if (rm_np) {
-				rm = of_reserved_mem_lookup(rm_np);
-				if (rm && rm->size) {
-					md1_loader.base = rm->base;
-					md1_loader.size = rm->size;
-					md1_loader.virt = memremap(rm->base, rm->size,
-								   MEMREMAP_WB);
-					if (!md1_loader.virt) {
-						pr_warn("md1_image: cannot map reserved MD1 memory\n");
-						md1_loader.size = 0;
-					}
-				}
-				of_node_put(rm_np);
-			}
-			of_node_put(np);
-		}
-		if (!md1_loader.virt) {
-			/* Current device DTB has no 'reg' in ccci-md1, so
-			 * of_reserved_mem_lookup() cannot find it.  Use CMA. */
-			md1_dma_pdev = platform_device_alloc("md1-image-dma", -1);
-			if (!md1_dma_pdev)
-				return -ENOMEM;
-			md1_dma_pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
-			md1_dma_pdev->dev.dma_mask = &md1_dma_pdev->dev.coherent_dma_mask;
-			if (platform_device_add(md1_dma_pdev)) {
-				platform_device_put(md1_dma_pdev);
-				md1_dma_pdev = NULL;
-				return -ENODEV;
-			}
-			md1_loader.virt = dma_alloc_coherent(&md1_dma_pdev->dev,
-							     MD1_CMA_SIZE,
-							     &md1_loader.dma_handle,
-							     GFP_KERNEL);
-			if (md1_loader.virt) {
-				md1_loader.base = md1_loader.dma_handle;
-				md1_loader.size = MD1_CMA_SIZE;
-				md1_loader.from_cma = true;
-				pr_info("md1_image: CMA fallback at 0x%llx size 0x%x\n",
-					(unsigned long long)md1_loader.base,
-					MD1_CMA_SIZE);
-			} else {
-				pr_warn("md1_image: no MD1 memory available\n");
-			}
-		}
-	}
+	md1_map_memory();
 
 	md1_kobj = kobject_create_and_add("md1_image", kernel_kobj);
 	if (!md1_kobj)
