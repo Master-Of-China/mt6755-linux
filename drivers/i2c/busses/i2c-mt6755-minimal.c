@@ -37,6 +37,9 @@
 #define I2C_CONTROL_DIR_CHANGE      (1 << 4)
 #define I2C_CONTROL_ACKERR_DET_EN   (1 << 5)
 
+/* Combined write+read ("WRRD") transaction length, as in the full mt65xx driver */
+#define I2C_WRRD_TRANAC_VALUE       0x0002
+
 /* Interrupt status bits */
 #define I2C_TRANSAC_COMP  (1 << 0)
 #define I2C_ACKERR        (1 << 1)
@@ -180,19 +183,25 @@ static int mt_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
     int i, ret;
     u16 control, timing;
 
+    /*
+     * One hardware initialisation per transfer.  For multi-message
+     * transfers (write register address, repeated START, read data) the
+     * controller must keep the bus between messages: resetting it (as the
+     * old code did) turns the repeated START into a STOP and breaks every
+     * 16-bit sensor register read.
+     */
+    mt_i2c_init_hw(i2c);
+
     for (i = 0; i < num; i++) {
         struct i2c_msg *msg = &msgs[i];
         bool is_read = msg->flags & I2C_M_RD;
         bool is_last = (i == num - 1);
 
-        /* Initialize hardware for each message */
-        mt_i2c_init_hw(i2c);
-
         /* Set timing for 100kHz */
         timing = ((13 - 1) << 8) | (13 - 1);
         mt_i2c_writew(i2c, I2C_TIMING, timing);
 
-        /* Set control register */
+        /* Set control register: RS keeps the bus for the next message */
         control = I2C_CONTROL_CLK_EXT_EN | I2C_CONTROL_ACKERR_DET_EN;
         if (!is_last)
             control |= I2C_CONTROL_RS;
@@ -204,11 +213,15 @@ static int mt_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
         else
             mt_i2c_writew(i2c, I2C_EXT_CONF, 0x1800);
 
-        /* Set delay length */
-        mt_i2c_writew(i2c, I2C_DELAY_LEN, 0x0002);
+        /* Vendor writes DELAY_LEN only without RS */
+        if (is_last)
+            mt_i2c_writew(i2c, I2C_DELAY_LEN, 0x0002);
 
         /* Set IO config (open-drain) */
         mt_i2c_writew(i2c, I2C_IO_CONFIG, 0x0003);
+
+        /* Clear FIFO address for this message (vendor does it per transfer) */
+        mt_i2c_writew(i2c, I2C_FIFO_ADDR_CLR, 0x0001);
 
         /* КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Set slave address WITH R/W bit! */
         if (is_read)
