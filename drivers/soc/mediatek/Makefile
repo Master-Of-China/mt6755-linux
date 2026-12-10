@@ -4,6 +4,7 @@ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
 obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
 obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o mt6755-pmic-access.o
 obj-$(CONFIG_MT6755_CPUFREQ) += mt6755-dvfs.o
+obj-$(CONFIG_MT6755_CAM_PROBE) += mt6755-cam-probe.o
 obj-$(CONFIG_MT6755_SPM) += mt6755-spm.o
 obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
 obj-$(CONFIG_MTK_SCPSYS) += mtk-scpsys.o

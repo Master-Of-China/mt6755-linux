@@ -72,6 +72,16 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+
+config MT6755_CAM_PROBE
+	tristate "MediaTek MT6755 camera bring-up probe"
+	depends on I2C
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Minimal I2C probe for the Samsung S5K3L8 camera sensor on the
+	  Meizu M5 Note (MT6755). It reproduces the stock power sequence
+	  and reads the sensor ID; it does not implement V4L2 streaming.
+
 config MT6755_SPM
 	tristate "MediaTek MT6755 SPM/PCM support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

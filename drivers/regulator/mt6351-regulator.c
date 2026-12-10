@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Minimal MediaTek MT6351 regulator driver: VLDO28 only.
+ * Minimal MediaTek MT6351 regulator driver.
  *
  * VLDO28 is a fixed 2.8 V rail (stock DTB: min = max = 2800000 uV) that
  * supplies the Meizu M5 Note touch panel. Its enable is bit 1 of PMIC
  * register 0x0aa2 (read from the stock kernel regulator table, flag 2165).
  * The 264 us enable delay is the stock "regulator-enable-ramp-delay".
+ *
+ * The camera LDOs (VCAMA/VCAMD/VCAMIO/VGP3) are added from the vendor
+ * mt6351 tables (pmic.c): same enable bit 1 in each LDO_CON0 register and
+ * an 8-bit VOSEL field at bits 8..10 of the matching *_ANA_CON0 register.
  *
  * Bound by the "mt6351-regulator" cell of mt6397-core.c, so the PMIC node
  * needs a child with compatible = "mediatek,mt6351-regulator".
@@ -13,6 +17,7 @@
 #include <linux/err.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
@@ -20,10 +25,67 @@
 #define MT6351_VLDO28_EN_REG	0x0aa2
 #define MT6351_VLDO28_EN_MASK	BIT(1)
 
+#define MT6351_LDO_EN_MASK	BIT(1)
+#define MT6351_LDO_VSEL_MASK	GENMASK(10, 8)
+
+/* Voltage tables from vendor pmic.c (mt6351_*_voltages[]). */
+static const int mt6351_vcama_voltages[] = {
+	1500000, 1800000, 2500000, 2800000,
+};
+
+static const int mt6351_vcamd_voltages[] = {
+	900000, 950000, 1000000, 1050000, 1100000, 1200000, 1210000,
+};
+
+static const int mt6351_vcamio_voltages[] = {
+	900000, 950000, 1000000, 1050000, 1200000, 1500000, 1800000,
+};
+
+static const int mt6351_vgp3_voltages[] = {
+	1000000, 1050000, 1100000, 1220000, 1300000, 1500000, 1800000, 1810000,
+};
+
 static const struct regulator_ops mt6351_fixed_ops = {
 	.enable = regulator_enable_regmap,
 	.disable = regulator_disable_regmap,
 	.is_enabled = regulator_is_enabled_regmap,
+};
+
+static const struct regulator_ops mt6351_ldo_ops = {
+	.enable = regulator_enable_regmap,
+	.disable = regulator_disable_regmap,
+	.is_enabled = regulator_is_enabled_regmap,
+	.list_voltage = regulator_list_voltage_table,
+	.map_voltage = regulator_map_voltage_iterate,
+	.get_voltage_sel = regulator_get_voltage_sel_regmap,
+	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+};
+
+#define MT6351_LDO_DESC(_name, _of, _en_reg, _vsel_reg, _table)		\
+{									\
+	.name = _name,							\
+	.of_match = _of,						\
+	.ops = &mt6351_ldo_ops,						\
+	.type = REGULATOR_VOLTAGE,					\
+	.owner = THIS_MODULE,						\
+	.n_voltages = ARRAY_SIZE(_table),				\
+	.volt_table = _table,						\
+	.enable_reg = _en_reg,						\
+	.enable_mask = MT6351_LDO_EN_MASK,				\
+	.enable_time = 264,						\
+	.vsel_reg = _vsel_reg,						\
+	.vsel_mask = MT6351_LDO_VSEL_MASK,				\
+}
+
+static const struct regulator_desc mt6351_ldo_descs[] = {
+	MT6351_LDO_DESC("vcama", "ldo_vcama", 0x0a12, 0x0ad6,
+			mt6351_vcama_voltages),
+	MT6351_LDO_DESC("vcamd", "ldo_vcamd", 0x0a40, 0x0b00,
+			mt6351_vcamd_voltages),
+	MT6351_LDO_DESC("vcamio", "ldo_vcamio", 0x0a58, 0x0b14,
+			mt6351_vcamio_voltages),
+	MT6351_LDO_DESC("vgp3", "ldo_vgp3", 0x0a80, 0x0afc,
+			mt6351_vgp3_voltages),
 };
 
 static const struct regulator_desc mt6351_vldo28_desc = {
@@ -44,6 +106,7 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	struct mt6397_chip *chip = dev_get_drvdata(pdev->dev.parent);
 	struct regulator_config config = { };
 	struct regulator_dev *rdev;
+	int i;
 
 	if (!chip || !chip->regmap)
 		return -ENODEV;
@@ -55,6 +118,15 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 				     "failed to register vldo28\n");
+
+	for (i = 0; i < ARRAY_SIZE(mt6351_ldo_descs); i++) {
+		rdev = devm_regulator_register(&pdev->dev,
+					       &mt6351_ldo_descs[i], &config);
+		if (IS_ERR(rdev))
+			return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+					     "failed to register %s\n",
+					     mt6351_ldo_descs[i].name);
+	}
 
 	return 0;
 }
@@ -68,5 +140,5 @@ static struct platform_driver mt6351_regulator_driver = {
 module_platform_driver(mt6351_regulator_driver);
 
 MODULE_ALIAS("platform:mt6351-regulator");
-MODULE_DESCRIPTION("Minimal MT6351 regulator driver (VLDO28 only)");
+MODULE_DESCRIPTION("Minimal MT6351 regulator driver");
 MODULE_LICENSE("GPL");

@@ -534,6 +534,42 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";
+
+		/* Основная камера: S5K3L8 QTECH @0x2d.
+		 * Последовательность питания снята со стокового телефона:
+		 * MCLK1 -> VCAMA -> VCAMD -> VCAMIO -> PDN -> AF_EN,
+		 * первый I2C не раньше ~23 мс после PDN. RST не используется. */
+		camera_main: camera@2d {
+			compatible = "samsung,s5k3l8";
+			reg = <0x2d>;
+			vcama-supply = <&mt6351_vcama>;
+			vcamd-supply = <&mt6351_vcamd>;
+			vcamio-supply = <&mt6351_vcamio>;
+			pwdn-gpios = <&pio 107 GPIO_ACTIVE_HIGH>;
+			af-en-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
+			mediatek,topckgen = <&topckgen>;
+			mediatek,imgsys = <&imgsys>;
+			mediatek,isp = <&isp>;
+			mediatek,spm = <&scpsys>;
+			status = "okay";
+		};
+
+		/* Фронтальная камера: S5K5E8YX KERR2 @0x10.
+		 * Отличается от основной: MCLK2, VGP3 1.22 В вместо VCAMD,
+		 * PDN GPIO108, без AF_EN. ID = 0x5E80. */
+		camera_sub: camera@10 {
+			compatible = "samsung,s5k5e8";
+			reg = <0x10>;
+			vcama-supply = <&mt6351_vcama>;
+			vcamd-supply = <&mt6351_vgp3>;
+			vcamio-supply = <&mt6351_vcamio>;
+			pwdn-gpios = <&pio 108 GPIO_ACTIVE_HIGH>;
+			mediatek,topckgen = <&topckgen>;
+			mediatek,imgsys = <&imgsys>;
+			mediatek,isp = <&isp>;
+			mediatek,spm = <&scpsys>;
+			status = "okay";
+		};
 	};
 
 	/* I2C3 (i2c_appm): MT6311 extbuck (VPROC) at 0x6b */
