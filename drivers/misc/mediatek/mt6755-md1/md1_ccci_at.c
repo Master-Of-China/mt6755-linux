@@ -40,10 +40,17 @@ static void md1_at_rx_cb(struct sk_buff *skb, void *priv)
 {
 	struct md1_ccci_header *h = (void *)skb->data;
 
-	if (skb->len >= CCCI_HEADER_SIZE && h->channel == CCCI_UART2_RX)
-		skb_pull(skb, CCCI_HEADER_SIZE);
-	else if (skb->len < CCCI_HEADER_SIZE)
-		skb_trim(skb, 0);
+	/* Queue 1 carries several CCCI channels (UART1, UART2, FS, IPC,
+	 * RPC), so only CCCI_UART2_RX belongs to this device. */
+	if (skb->len < CCCI_HEADER_SIZE || h->channel != CCCI_UART2_RX) {
+		if (skb->len >= CCCI_HEADER_SIZE)
+			pr_info("md1_at: drop ch=%u len=%u\n", h->channel,
+				skb->len);
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	skb_pull(skb, CCCI_HEADER_SIZE);
 
 	spin_lock(&md1_at_rx_lock);
 	skb_queue_tail(&md1_at_rx_list, skb);
@@ -122,7 +129,7 @@ static ssize_t md1_at_write(struct file *file, const char __user *buf,
 	h->data[1] = count + CCCI_HEADER_SIZE;
 	h->channel = CCCI_UART2_TX;
 	h->seq_num = 0;
-	h->assert_bit = 1;
+	h->assert_bit = 0;
 	h->reserved = 0;
 
 	if (copy_from_user(skb_put(skb, count), buf, count)) {
@@ -131,6 +138,8 @@ static ssize_t md1_at_write(struct file *file, const char __user *buf,
 	}
 
 	ret = md1_cldma_send_skb(CCCI_AT_QUEUE, skb, HZ);
+	if (ret)
+		pr_info("md1_at: write of %zu bytes failed: %d\n", count, ret);
 	return ret ? ret : count;
 }
 

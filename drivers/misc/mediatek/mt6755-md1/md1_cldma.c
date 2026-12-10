@@ -12,6 +12,8 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -211,6 +213,12 @@ struct md1_cldma {
 	u32 capability;
 	u32 smem_size;
 	unsigned int irq[3];
+	u8 q_raw[128];
+	int q_len;
+	u8 q_features[64];
+	bool have_query;
+	md1_cldma_rx_cb_t q1_cb;
+	void *q1_priv;
 	bool started;
 };
 
@@ -483,6 +491,14 @@ static const u8 md1_ap_support[64] = {
 	[11] = 1, /* MISC_INFO_CLIB_TIME */
 	[12] = 1, /* MISC_INFO_C2K */
 	[13] = 3, /* MD_IMAGE_START_MEMORY: OPTIONAL_SUPPORT */
+	[14] = 1, /* CCISM_SHARE_MEMORY */
+	[15] = 1, /* CCB_SHARE_MEMORY */
+	[16] = 1, /* DHL_RAW_SHARE_MEMORY */
+	[17] = 1, /* DT_NETD_SHARE_MEMORY */
+	[18] = 1, /* DT_USB_SHARE_MEMORY */
+	[19] = 2, /* EE_AFTER_EPOF */
+	[20] = 2, /* CCMNI_MTU */
+	[21] = 1, /* MISC_INFO_CUSTOMER_VAL */
 };
 
 static void md1_send_runtime_data(const u8 *md_features)
@@ -548,61 +564,69 @@ static void md1_send_runtime_data(const u8 *md_features)
 			if (md_ver == 0 && md1_ap_support[i] >= 2)
 				resp = 2;
 		} else if (md_mask == 4) {
-			if (md_ver >= 0)
-				resp = 2;
+			resp = 2;
 		}
-		q->feature_set[i].support_mask = resp;
-		q->feature_set[i].version = 0;
 		f.support_info.support_mask = resp;
 
-		if (resp != 2)
-			continue;
+		/* Stock append_runtime_feature() emits the 8-byte header for
+		 * every feature, supported or not; only the payload is omitted
+		 * when data_len is zero.  Skipping entries would shift every
+		 * following feature and the modem fails to parse the blob.
+		 * The packet itself keeps feature_set zeroed, as stock does. */
+		if (resp == 2) {
+			switch (i) {
+			case 0: /* BOOT_INFO */
+				f.data_len = 16; /* ccci_runtime_boot_info */
+				data[0] = 0; /* CCCI_CONTROL_RX */
+				data[1] = 0; /* NORMAL_BOOT_ID */
+				break;
+			case 1: /* EXCEPTION_SHARE_MEMORY */
+			case 4: /* MD1MD3_SHARE_MEMORY */
+			case 13: /* MD_IMAGE_START_MEMORY */
+			{
+				struct md1_runtime_shm *s = (void *)data;
 
-		switch (i) {
-		case 0: /* BOOT_INFO */
-			f.data_len = 16; /* sizeof(struct ccci_runtime_boot_info) */
-			data[0] = 0; /* CCCI_CONTROL_RX */
-			data[1] = 0; /* NORMAL_BOOT_ID */
-			break;
-		case 1: /* EXCEPTION_SHARE_MEMORY */
-		case 4: /* MD1MD3_SHARE_MEMORY */
-		case 13: /* MD_IMAGE_START_MEMORY */
-		{
-			struct md1_runtime_shm *s = (void *)data;
-
-			f.data_len = sizeof(*s);
-			if (i == 1) {
-				s->addr = MD1_SMEM_MD_VIEW + MD1_SMEM_EXC_OFFSET;
-				s->size = MD1_SMEM_EXC_SIZE;
-			} else if (i == 13) {
-				s->addr = MD1_MD_IMAGE_BASE;
-				s->size = MD1_MD_IMAGE_SIZE;
-			} else {
-				/* no MD3 / md1-md3 region on this device */
-				s->addr = 0;
-				s->size = 0;
+				f.data_len = sizeof(*s);
+				if (i == 1) {
+					s->addr = MD1_SMEM_MD_VIEW + MD1_SMEM_EXC_OFFSET;
+					s->size = MD1_SMEM_EXC_SIZE;
+				} else if (i == 13) {
+					s->addr = MD1_MD_IMAGE_BASE;
+					s->size = MD1_MD_IMAGE_SIZE;
+				} else {
+					/* no MD3 / md1-md3 region on this device */
+					s->addr = 0;
+					s->size = 0;
+				}
+				break;
 			}
-			break;
-		}
-		case 5: /* HIF_DMA_REMAP */
-		case 6: /* RTC_32K_LESS */
-		case 8: /* GPS_COCLOCK */
-			f.data_len = 16;
-			break;
-		case 7: /* RANDOM_SEED */
-			f.data_len = 16;
-			get_random_bytes(&data[0], 4);
-			break;
-		case 9: /* SBP_ID */
-			f.data_len = 16;
-			break;
-		case 10: /* CCCI: FEATURE_SEQ_CHECK_EN | FEATURE_POLL_MD_EN */
-			f.data_len = 16;
-			data[0] = 0x3;
-			break;
-		default:
-			f.data_len = 0;
-			break;
+			case 5: /* HIF_DMA_REMAP */
+			case 6: /* RTC_32K_LESS */
+			case 8: /* GPS_COCLOCK */
+				f.data_len = 16;
+				break;
+			case 7: /* RANDOM_SEED */
+				f.data_len = 16;
+				get_random_bytes(&data[0], 4);
+				break;
+			case 9: /* SBP_ID */
+				f.data_len = 16;
+				break;
+			case 10: /* CCCI: SEQ_CHECK | POLL_MD */
+				f.data_len = 16;
+				data[0] = 0x3;
+				break;
+			case 19: /* EE_AFTER_EPOF */
+				f.data_len = 16;
+				break;
+			case 20: /* CCMNI_MTU = NET_RX_BUF - sizeof(ccci_header) */
+				f.data_len = 4;
+				data[0] = 3584 - 16;
+				break;
+			default:
+				f.data_len = 0;
+				break;
+			}
 		}
 
 		if (rt) {
@@ -621,20 +645,823 @@ static void md1_send_runtime_data(const u8 *md_features)
 	md1_cldma_send_skb(0, skb, HZ);
 }
 
+#define CCCI_CH_UART2_RX	10
+#define CCCI_CH_FS_RX		14
+#define CCCI_CH_RPC_RX		32
+#define CCCI_CH_RPC_TX		33
+#define CCCI_CH_FS_TX		15
+#define RPC_API_RESP_ID		0xFFFF0000u
+#define FS_API_RESP_ID		0xFFFF0000u
+#define MD1_FS_TX_QUEUE		1
+#define FS_CCCI_OP_OPEN		0x1001
+#define FS_CCCI_OP_SEEK		0x1002
+#define FS_CCCI_OP_READ		0x1003
+#define FS_CCCI_OP_CLOSE	0x1005
+#define FS_CCCI_OP_CLOSEALL	0x1006
+#define FS_CCCI_OP_GETFILESIZE	0x1009
+#define FS_CCCI_OP_GETATTRIBUTES	0x1010
+#define FS_CCCI_OP_FINDFIRST	0x1012
+#define FS_CCCI_OP_FINDNEXT	0x1013
+#define FS_CCCI_OP_FINDCLOSE	0x1014
+#define FS_CCCI_OP_GETDISKINFO	0x100E
+#define FS_ATTR_DIR		0x10
+#define FS_ATTR_ARCHIVE		0x20
+
+static void md1_dump_tx(const char *tag, const u8 *p, size_t len)
+{
+	size_t i, n = min_t(size_t, len, 48);
+
+	pr_info("md1_cldma: %s tx %zu:", tag, len);
+	for (i = 0; i + 4 <= n; i += 4) {
+		u32 v;
+
+		memcpy(&v, p + i, 4);
+		pr_cont(" %08x", v);
+	}
+	pr_cont("\n");
+}
+
+/* FS/RPC replies use the same 5-word CCCI header: data0, length, channel,
+ * reqBuf and the op id, followed by npacks and (len, data) packs. */
+static void md1_fs_send(struct md1_cldma *c, struct sk_buff *skb, u32 op_id,
+			int npacks, const void **packs, const u32 *lens)
+{
+	u32 chword, *w;
+	size_t len = 20 + 4;
+	struct sk_buff *out;
+	u8 *o;
+	int i;
+
+	for (i = 0; i < npacks; i++)
+		len += 4 + ((lens[i] + 3) & ~3u);
+
+	out = alloc_skb(len, GFP_ATOMIC);
+	if (!out)
+		return;
+	o = skb_put(out, len);
+	memset(o, 0, len);
+
+	*(u32 *)(o + 0) = 0;
+	*(u32 *)(o + 4) = len;
+	memcpy(&chword, skb->data + 8, 4);
+	chword = (chword & ~0xFFFFu) | CCCI_CH_FS_TX;
+	*(u32 *)(o + 8) = chword;
+	memcpy(o + 12, skb->data + 12, 4);	/* reqBuf */
+	*(u32 *)(o + 16) = op_id | FS_API_RESP_ID;
+	*(u32 *)(o + 20) = npacks;
+
+	w = (u32 *)(o + 24);
+	for (i = 0; i < npacks; i++) {
+		*w++ = lens[i];
+		if (lens[i]) {
+			memcpy(w, packs[i], lens[i]);
+			w = (u32 *)((u8 *)w + ((lens[i] + 3) & ~3u));
+		}
+	}
+
+	md1_dump_tx("fs", o, len);
+	/* experiment: FS replies on queue 0 instead of 1 */
+	md1_cldma_send_skb(MD1_FS_TX_QUEUE, out, HZ);
+}
+
+struct md1_disk_info {
+	char label[24];
+	char drive_letter;
+	char write_protect;
+	char reserved[2];
+	u32 serial_number;
+	u32 first_physical_sector;
+	u32 fat_type;
+	u32 fat_count;
+	u32 max_dir_entries;
+	u32 bytes_per_sector;
+	u32 sectors_per_cluster;
+	u32 total_clusters;
+	u32 bad_clusters;
+	u32 free_clusters;
+	u32 files;
+	u32 file_chains;
+	u32 free_chains;
+	u32 largest_free_chain;
+} __packed;
+
+#define MD1_FS_ROOT		"/root/md1-fs"
+#define MD1_FS_MAX_FILES	8
+#define MD1_FS_MAX_DATA		3500
+
+static struct file *md1_fs_tab[MD1_FS_MAX_FILES];
+static DEFINE_MUTEX(md1_fs_lock);
+
+/* "Z:\NVRAM\CALIBRAT\AV01_000" (UTF-16LE) -> MD1_FS_ROOT/NVRAM/CALIBRAT/... */
+static int md1_fs_mkpath(const u8 *p, u32 len, char *out, size_t outlen)
+{
+	char raw[192];
+	u32 i, n = 0;
+	char *q;
+
+	if (!p || len < 4 || len >= sizeof(raw) * 2)
+		return -EINVAL;
+	for (i = 0; i + 1 < len && n < sizeof(raw) - 1; i += 2) {
+		raw[n++] = p[i];
+		if (!p[i])
+			break;
+	}
+	raw[n] = 0;
+
+	if (strncmp(raw, "Z:", 2))
+		return -EINVAL;
+	q = raw + 2;
+	while (*q == '\\' || *q == '/')
+		q++;
+
+	snprintf(out, outlen, MD1_FS_ROOT "/%s", q);
+	for (q = out; *q; q++)
+		if (*q == '\\')
+			*q = '/';
+	return 0;
+}
+
+struct md1_fs_param {
+	const u8 *p;
+	u32 len;
+};
+
+static int md1_fs_params(struct sk_buff *skb, struct md1_fs_param *par, int max)
+{
+	u32 num = 0, off = 24, plen;
+	int i;
+
+	if (skb->len >= 24)
+		memcpy(&num, skb->data + 20, 4);
+	if (num > max)
+		num = max;
+	for (i = 0; i < num; i++) {
+		if (off + 4 > skb->len)
+			return i;
+		memcpy(&plen, skb->data + off, 4);
+		off += 4;
+		if (off + plen > skb->len)
+			return i;
+		par[i].p = skb->data + off;
+		par[i].len = plen;
+		off += (plen + 3) & ~3u;
+	}
+	return num;
+}
+
+static struct file *md1_fs_get(u32 h)
+{
+	struct file *f = NULL;
+
+	if (!h || h > MD1_FS_MAX_FILES)
+		return NULL;
+	mutex_lock(&md1_fs_lock);
+	f = md1_fs_tab[h - 1];
+	mutex_unlock(&md1_fs_lock);
+	return f;
+}
+
+
+/* ---- directory enumeration (FINDFIRST / FINDNEXT) ---- */
+struct md1_dosdir {
+	char name[8];
+	char ext[3];
+	u8 attr;
+	u8 ntres;
+	u8 ctime10;
+	s32 create_dt;
+	u16 last_access;
+	u16 first_cluster_hi;
+	s32 dt;
+	u16 first_cluster;
+	u32 file_size;
+	u32 cluster;
+	u32 index;
+	u32 stamp;
+	u32 drive;
+	u32 serial;
+} __packed;
+
+#define MD1_FIND_MAX	192
+
+struct md1_find_ctx {
+	char dir[192];
+	char names[MD1_FIND_MAX][40];
+	u8 isdir[MD1_FIND_MAX];
+	int count;
+	int idx;
+	bool active;
+};
+
+struct md1_dir_walk {
+	struct dir_context ctx;
+	struct md1_find_ctx *fc;
+};
+
+static struct md1_find_ctx md1_find;
+
+static bool md1_dir_actor(struct dir_context *ctx, const char *name, int namlen,
+			  loff_t off, u64 ino, unsigned int d_type)
+{
+	struct md1_dir_walk *w = container_of(ctx, struct md1_dir_walk, ctx);
+	struct md1_find_ctx *fc = w->fc;
+
+	(void)off;
+	(void)ino;
+	if (fc->count >= MD1_FIND_MAX || namlen <= 0 || namlen >= 40)
+		return true;
+	memcpy(fc->names[fc->count], name, namlen);
+	fc->names[fc->count][namlen] = 0;
+	fc->isdir[fc->count] = (d_type == DT_DIR);
+	fc->count++;
+	return true;
+}
+
+static int md1_find_scan(const char *dir, struct md1_find_ctx *fc)
+{
+	struct md1_dir_walk w = {
+		.ctx = { .actor = md1_dir_actor },
+		.fc = fc,
+	};
+	struct file *f;
+	int ret;
+
+	fc->count = 0;
+	f = filp_open(dir, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	if (!S_ISDIR(file_inode(f)->i_mode)) {
+		fput(f);
+		return -ENOTDIR;
+	}
+	ret = iterate_dir(f, &w.ctx);
+	fput(f);
+	return ret;
+}
+
+static char md1_up(char c)
+{
+	return (c >= 'a' && c <= 'z') ? c - 'a' + 'A' : c;
+}
+
+static char md1_lo(char c)
+{
+	return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+static bool md1_wild(const char *pat, const char *name)
+{
+	while (*pat) {
+		if (*pat == '*') {
+			while (*pat == '*')
+				pat++;
+			if (!*pat)
+				return true;
+			while (*name) {
+				if (md1_wild(pat, name))
+					return true;
+				name++;
+			}
+			return false;
+		}
+		if (!*name)
+			return false;
+		if (*pat != '?' && md1_lo(*pat) != md1_lo(*name))
+			return false;
+		pat++;
+		name++;
+	}
+	return !*name;
+}
+
+static void md1_mk83(const char *name, struct md1_dosdir *d, bool is_dir)
+{
+	const char *dot = strrchr(name, '.');
+	size_t nl = dot ? (size_t)(dot - name) : strlen(name);
+	size_t el = dot ? strlen(dot + 1) : 0;
+	size_t i;
+
+	memset(d->name, ' ', sizeof(d->name));
+	memset(d->ext, ' ', sizeof(d->ext));
+	for (i = 0; i < nl && i < sizeof(d->name); i++)
+		d->name[i] = md1_up(name[i]);
+	for (i = 0; i < el && i < sizeof(d->ext); i++)
+		d->ext[i] = md1_up(dot[1 + i]);
+	d->attr = is_dir ? FS_ATTR_DIR : FS_ATTR_ARCHIVE;
+	d->drive = 'Z';
+}
+
+static void md1_find_reply(struct md1_cldma *c, struct sk_buff *skb, u32 op,
+			   int idx, const char *base, u32 maxlen, u32 retval)
+{
+	struct md1_dosdir d;
+	const void *pk[3];
+	u32 lens[3];
+	u8 *u16;
+	u32 i, ret = retval;
+	size_t nl = strlen(md1_find.names[idx]);
+
+	memset(&d, 0, sizeof(d));
+	md1_mk83(md1_find.names[idx], &d, md1_find.isdir[idx]);
+	d.ntres = 1;	/* LFN match */
+
+	u16 = kmalloc(2 * 65, GFP_ATOMIC);
+	if (!u16) {
+		u32 err = (u32)-44;
+
+		pk[0] = &err;
+		lens[0] = 4;
+		md1_fs_send(c, skb, op, 1, pk, lens);
+		return;
+	}
+	for (i = 0; i < nl && i < 63; i++) {
+		u16[2 * i] = md1_find.names[idx][i];
+		u16[2 * i + 1] = 0;
+	}
+	u16[2 * i] = 0;
+	u16[2 * i + 1] = 0;
+
+	pk[0] = &ret;
+	lens[0] = 4;
+	pk[1] = &d;
+	lens[1] = sizeof(d);
+	pk[2] = u16;
+	lens[2] = min_t(u32, 2 * (i + 1), (maxlen + 1) * 2);
+	md1_fs_send(c, skb, op, 3, pk, lens);
+	kfree(u16);
+	(void)base;
+}
+
+static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
+{
+	struct md1_fs_param par[6];
+	struct md1_disk_info di;
+	char path[192];
+	const void *pk[3];
+	u32 lens[3];
+	u32 op = 0, v0 = 0, v1 = 0, h = 0;
+	int num, i;
+
+	if (skb->len >= 20)
+		memcpy(&op, skb->data + 16, 4);
+	num = md1_fs_params(skb, par, 6);
+
+	pr_info("md1_cldma: fs op=0x%x n=%d len=%u:", op, num, skb->len);
+	for (i = 0; i < num; i++) {
+		if (par[i].len && par[i].p[1] == 0 && par[i].p[0] >= 0x20) {
+			char tmp[96];
+			u32 k, m = 0;
+
+			for (k = 0; k + 1 < par[i].len && m < sizeof(tmp) - 1; k += 2)
+				tmp[m++] = par[i].p[k];
+			tmp[m] = 0;
+			pr_cont(" '%s'", tmp);
+		} else if (par[i].len >= 4) {
+			u32 v;
+
+			memcpy(&v, par[i].p, 4);
+			pr_cont(" %u", v);
+		}
+	}
+	pr_cont("\n");
+
+	switch (op) {
+	case FS_CCCI_OP_GETDISKINFO:
+		/* stock always reports failure here but returns the struct */
+		memset(&di, 0, sizeof(di));
+		strscpy(di.label, "Z:", sizeof(di.label));
+		di.drive_letter = 'Z';
+		di.fat_type = 2;
+		di.bytes_per_sector = 512;
+		di.sectors_per_cluster = 8;
+		di.total_clusters = 0x20000;
+		di.free_clusters = 0x10000;
+		v0 = (u32)-1;
+		pk[0] = &v0;
+		lens[0] = 4;
+		pk[1] = &di;
+		lens[1] = sizeof(di);
+		md1_fs_send(c, skb, op, 2, pk, lens);
+		goto out;
+
+	case FS_CCCI_OP_GETATTRIBUTES:
+	case FS_CCCI_OP_OPEN: {
+		struct file *f;
+		u32 flags = 0;
+
+		if (num < 1 || md1_fs_mkpath(par[0].p, par[0].len, path,
+					    sizeof(path))) {
+			v0 = (u32)-19;	/* PATH_NOT_FOUND */
+			break;
+		}
+		if (op == FS_CCCI_OP_OPEN && num >= 2 && par[1].len >= 4)
+			memcpy(&flags, par[1].p, 4);
+
+		if (op == FS_CCCI_OP_GETATTRIBUTES) {
+			umode_t mode;
+
+			f = filp_open(path, O_RDONLY, 0);
+			if (IS_ERR(f)) {
+				v0 = (u32)-9;
+				break;
+			}
+			mode = file_inode(f)->i_mode;
+			/* stock returns the attribute mask as the result */
+			v0 = S_ISDIR(mode) ? FS_ATTR_DIR : FS_ATTR_ARCHIVE;
+			fput(f);
+			break;
+		}
+
+		{
+			int oflags = O_RDONLY;
+
+			if (flags & 0x10000)	/* FS_CREATE */
+				oflags = O_RDWR | O_CREAT;
+			if (flags & 0x20000)	/* FS_CREATE_ALWAYS */
+				oflags = O_RDWR | O_CREAT | O_TRUNC;
+			if (!(flags & 0x100))	/* not FS_READ_ONLY */
+				oflags |= O_RDWR;
+
+			f = filp_open(path, oflags, 0660);
+			if (IS_ERR(f)) {
+				v0 = (u32)-9;
+				break;
+			}
+			mutex_lock(&md1_fs_lock);
+			for (i = 0; i < MD1_FS_MAX_FILES; i++) {
+				if (!md1_fs_tab[i]) {
+					md1_fs_tab[i] = f;
+					v0 = i + 1;
+					break;
+				}
+			}
+			mutex_unlock(&md1_fs_lock);
+			if (i == MD1_FS_MAX_FILES) {
+				fput(f);
+				v0 = (u32)-5;
+			}
+		}
+		break;
+	}
+
+	case FS_CCCI_OP_GETFILESIZE: {
+		struct file *f;
+
+		if (num < 1 || par[0].len < 4) {
+			v0 = (u32)-10;
+			break;
+		}
+		memcpy(&h, par[0].p, 4);
+		f = md1_fs_get(h);
+		if (!f) {
+			v0 = (u32)-10;
+			break;
+		}
+		v0 = 0;
+		v1 = i_size_read(file_inode(f));
+		pk[0] = &v0;
+		lens[0] = 4;
+		pk[1] = &v1;
+		lens[1] = 4;
+		md1_fs_send(c, skb, op, 2, pk, lens);
+		goto out;
+	}
+
+	case FS_CCCI_OP_READ: {
+		struct file *f;
+		u8 *buf;
+		u32 want = MD1_FS_MAX_DATA;
+		ssize_t got;
+
+		if (num < 1 || par[0].len < 4) {
+			v0 = (u32)-10;
+			break;
+		}
+		memcpy(&h, par[0].p, 4);
+		if (num >= 2 && par[1].len >= 4)
+			memcpy(&want, par[1].p, 4);
+		if (want > MD1_FS_MAX_DATA)
+			want = MD1_FS_MAX_DATA;
+		f = md1_fs_get(h);
+		if (!f) {
+			v0 = (u32)-10;
+			break;
+		}
+		buf = kmalloc(want, GFP_ATOMIC);
+		if (!buf) {
+			v0 = (u32)-44;
+			break;
+		}
+		mutex_lock(&md1_fs_lock);
+		got = kernel_read(f, buf, want, &f->f_pos);
+		mutex_unlock(&md1_fs_lock);
+		if (got < 0) {
+			kfree(buf);
+			v0 = (u32)got;
+			break;
+		}
+		v0 = 0;
+		v1 = got;
+		pk[0] = &v0;
+		lens[0] = 4;
+		pk[1] = &v1;
+		lens[1] = 4;
+		pk[2] = buf;
+		lens[2] = got;
+		md1_fs_send(c, skb, op, 3, pk, lens);
+		kfree(buf);
+		goto out;
+	}
+
+	case FS_CCCI_OP_SEEK: {
+		struct file *f;
+		u32 off2 = 0, whence = 0;
+
+		if (num < 3 || par[0].len < 4) {
+			v0 = (u32)-10;
+			break;
+		}
+		memcpy(&h, par[0].p, 4);
+		memcpy(&off2, par[1].p, 4);
+		memcpy(&whence, par[2].p, 4);
+		f = md1_fs_get(h);
+		if (!f) {
+			v0 = (u32)-10;
+			break;
+		}
+		mutex_lock(&md1_fs_lock);
+		if (whence == 0)
+			f->f_pos = off2;
+		else if (whence == 1)
+			f->f_pos += off2;
+		else
+			f->f_pos = i_size_read(file_inode(f)) + off2;
+		mutex_unlock(&md1_fs_lock);
+		v0 = 0;
+		break;
+	}
+
+	case FS_CCCI_OP_CLOSE: {
+		struct file *f = NULL;
+
+		if (num >= 1 && par[0].len >= 4) {
+			memcpy(&h, par[0].p, 4);
+			if (h && h <= MD1_FS_MAX_FILES) {
+				mutex_lock(&md1_fs_lock);
+				f = md1_fs_tab[h - 1];
+				md1_fs_tab[h - 1] = NULL;
+				mutex_unlock(&md1_fs_lock);
+			}
+		}
+		if (f) {
+			fput(f);
+			v0 = 0;
+		} else {
+			v0 = (u32)-10;
+		}
+		break;
+	}
+
+
+	case FS_CCCI_OP_FINDFIRST: {
+		char pat[192], *base, *mask;
+		u32 maxlen = 32;
+		int k;
+
+		if (num < 1 || md1_fs_mkpath(par[0].p, par[0].len, pat,
+					    sizeof(pat))) {
+			v0 = (u32)-19;
+			break;
+		}
+		if (num >= 4 && par[3].len >= 4)
+			memcpy(&maxlen, par[3].p, 4);
+		if (maxlen == 0 || maxlen > 64)
+			maxlen = 64;
+
+		mask = strrchr(pat, '/');
+		if (!mask) {
+			v0 = (u32)-19;
+			break;
+		}
+		*mask++ = 0;
+		base = pat;
+		strscpy(md1_find.dir, base, sizeof(md1_find.dir));
+		if (md1_find_scan(base, &md1_find) < 0) {
+			v0 = (u32)-9;
+			break;
+		}
+		for (k = 0; k < md1_find.count; k++)
+			if (md1_find.names[k][0] != '.' &&
+			    md1_wild(mask, md1_find.names[k]))
+				break;
+		if (k == md1_find.count) {
+			v0 = (u32)-6;	/* NO_MORE_FILES */
+			break;
+		}
+		md1_find.idx = k + 1;
+		md1_find.active = true;
+		md1_find_reply(c, skb, op, k, base, maxlen, 1);
+		goto out;
+	}
+
+	case FS_CCCI_OP_FINDNEXT: {
+		char *base = md1_find.dir, *mask;
+		u32 maxlen = 32;
+		int k;
+
+		if (!md1_find.active) {
+			v0 = (u32)-10;
+			break;
+		}
+		if (num >= 2 && par[1].len >= 4)
+			memcpy(&maxlen, par[1].p, 4);
+		if (maxlen == 0 || maxlen > 64)
+			maxlen = 64;
+		/* pattern is not kept between calls; match everything */
+		mask = (char *)"*";
+		for (k = md1_find.idx; k < md1_find.count; k++)
+			if (md1_find.names[k][0] != '.')
+				break;
+		if (k >= md1_find.count) {
+			v0 = (u32)-6;
+			break;
+		}
+		md1_find.idx = k + 1;
+		md1_find_reply(c, skb, op, k, base, maxlen, 0);
+		goto out;
+	}
+
+	case FS_CCCI_OP_FINDCLOSE:
+		md1_find.active = false;
+		v0 = 0;
+		break;
+
+	case FS_CCCI_OP_CLOSEALL:
+		mutex_lock(&md1_fs_lock);
+		for (i = 0; i < MD1_FS_MAX_FILES; i++) {
+			if (md1_fs_tab[i]) {
+				fput(md1_fs_tab[i]);
+				md1_fs_tab[i] = NULL;
+			}
+		}
+		mutex_unlock(&md1_fs_lock);
+		v0 = 0;
+		break;
+
+	default:
+		v0 = (u32)-18;
+		break;
+	}
+
+	pk[0] = &v0;
+	lens[0] = 4;
+	md1_fs_send(c, skb, op, 1, pk, lens);
+out:
+	dev_kfree_skb(skb);
+}
+
+/* Values of MD1_SIM1_HOT_PLUG_EINT@0 from the stock DTS, indexed by the
+ * SIM_HOT_PLUG_EINT_* type the modem asks for. */
+static const u32 md1_eint_attr[7] = {
+	0,   /* EINT_NUMBER: interrupts[0] */
+	100, /* DEBOUNCETIME: 0x186a0 us / 1000 */
+	0,   /* POLARITY: IRQ_TYPE_LEVEL_LOW -> 0 */
+	0,   /* SENSITIVITY: -> 0 */
+	0,   /* SOCKETTYPE */
+	0,   /* DEDICATEDEN */
+	1,   /* SRCPIN */
+};
+
+static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
+{
+	struct md1_ccci_header *h = (void *)skb->data;
+	const size_t len = 16 + 4 + 4 + 2 * (4 + 4);
+	struct sk_buff *out;
+	u32 op_id = 0, para_num = 0, type = 0, val = 0xFFFFFFFFu;
+	u32 off, plen, chword;
+	u8 *o;
+
+	if (skb->len < 24) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	memcpy(&op_id, skb->data + 16, 4);
+	memcpy(&para_num, skb->data + 20, 4);
+
+	/* params: u32 len + data, 4-byte aligned; the last one is the type */
+	off = 24;
+	if (para_num && para_num <= 6) {
+		u32 i;
+
+		for (i = 0; i < para_num && off + 4 <= skb->len; i++) {
+			memcpy(&plen, skb->data + off, 4);
+			off += 4;
+			if (i == para_num - 1 && plen >= 4 && off + 4 <= skb->len)
+				memcpy(&type, skb->data + off, 4);
+			off += (plen + 3) & ~3u;
+		}
+	}
+
+	if (op_id == 0x4005 && type < 7)
+		val = md1_eint_attr[type];
+
+	out = alloc_skb(len, GFP_ATOMIC);
+	if (!out) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	o = skb_put(out, len);
+	memset(o, 0, len);
+	*(u32 *)(o + 0) = 0;
+	*(u32 *)(o + 4) = len;
+	/* Stock reuses the request buffer, so seq_num/assert_bit survive and
+	 * only the channel is replaced. */
+	memcpy(&chword, skb->data + 8, 4);
+	chword = (chword & ~0xFFFFu) | CCCI_CH_RPC_TX;
+	*(u32 *)(o + 8) = chword;
+	*(u32 *)(o + 12) = h->reserved;
+	*(u32 *)(o + 16) = op_id | RPC_API_RESP_ID;
+	*(u32 *)(o + 20) = 2;		/* ret + value */
+	*(u32 *)(o + 24) = 4;
+	*(u32 *)(o + 28) = (val == 0xFFFFFFFFu) ? 0xFFFFFFFFu : 0;
+	*(u32 *)(o + 32) = 4;
+	*(u32 *)(o + 36) = val;
+
+	pr_info("md1_cldma: rpc op=0x%x type=%u val=0x%x\n", op_id, type, val);
+	md1_dump_tx("rpc", o, len);
+	dev_kfree_skb(skb);
+	md1_cldma_send_skb(1, out, HZ);
+}
+
+static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
+{
+	struct md1_cldma *c = priv;
+	struct md1_ccci_header *h = (void *)skb->data;
+
+	if (skb->len < sizeof(*h)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	if (h->channel == CCCI_CH_UART2_RX && c->q1_cb) {
+		c->q1_cb(skb, c->q1_priv);
+		return;
+	}
+	if (h->channel == CCCI_CH_RPC_RX) {
+		md1_rpc_reply(c, skb);
+		return;
+	}
+	if (h->channel == CCCI_CH_FS_RX) {
+		md1_fs_reply(c, skb);
+		return;
+	}
+	{
+		u32 *w = (void *)skb->data;
+		int n = min_t(int, skb->len, 64) / 4;
+		int i;
+
+		pr_info("md1_cldma: q1 ch=%u len=%u:", h->channel, skb->len);
+		for (i = 0; i < n; i++)
+			pr_cont(" %08x", w[i]);
+		pr_cont("\n");
+	}
+	dev_kfree_skb(skb);
+}
+
+static void md1_rx_log_cb(struct sk_buff *skb, void *priv){
+	struct md1_ccci_header *h = (void *)skb->data;
+
+	if (skb->len >= sizeof(*h))
+		pr_info("md1_cldma: rx ch=%u seq=%u len=%u d0=%08x d1=%08x\n",
+			h->channel, h->seq_num, skb->len, h->data[0], h->data[1]);
+	else
+		pr_info("md1_cldma: rx short len=%u\n", skb->len);
+	dev_kfree_skb(skb);
+}
+
 static void md1_ctrl_debug_cb(struct sk_buff *skb, void *priv)
 {
+	struct md1_cldma *c = priv;
 	u32 *w = (void *)skb->data;
-	int n = min_t(int, skb->len, 32);
+	int n = min_t(int, skb->len, 128);
 	int i;
 
 	pr_info("md1_cldma: CTRL rx %d bytes:", skb->len);
-	for (i = 0; i < n / 4; i++)
+	for (i = 0; i < n / 4; i++) {
+		if (i && !(i % 8))
+			pr_cont("\n md1_cldma:  ");
 		pr_cont(" %08x", w[i]);
+	}
 	pr_cont("\n");
 
 	if (skb->len >= 88 && w[0] == 0xffffffff && w[1] == 0 &&
-	    w[3] == 0x5555ffff)
-		md1_send_runtime_data((u8 *)skb->data + 20);
+	    w[3] == 0x5555ffff) {
+		c->q_len = min_t(int, skb->len, (int)sizeof(c->q_raw));
+		memcpy(c->q_raw, skb->data, c->q_len);
+		memcpy(c->q_features, (u8 *)skb->data + 20,
+		       sizeof(c->q_features));
+		c->have_query = true;
+		md1_send_runtime_data(c->q_features);
+	}
 
 	dev_kfree_skb(skb);
 }
@@ -779,6 +1606,12 @@ int md1_cldma_register_rx(unsigned int queue, md1_cldma_rx_cb_t cb, void *priv)
 	c = md1_cldma_ctrl;
 	if (!c || !c->started) {
 		ret = -ENODEV;
+	} else if (queue == 1) {
+		/* keep the queue-1 demultiplexer, remember the AT callback */
+		c->q1_cb = cb;
+		c->q1_priv = priv;
+		c->rx_hook[1].cb = md1_q1_demux_cb;
+		c->rx_hook[1].priv = c;
 	} else {
 		c->rx_hook[queue].cb = cb;
 		c->rx_hook[queue].priv = priv;
@@ -796,7 +1629,10 @@ void md1_cldma_unregister_rx(unsigned int queue)
 		return;
 	mutex_lock(&md1_cldma_api_lock);
 	c = md1_cldma_ctrl;
-	if (c) {
+	if (c && queue == 1) {
+		c->q1_cb = NULL;
+		c->q1_priv = NULL;
+	} else if (c) {
 		c->rx_hook[queue].cb = NULL;
 		c->rx_hook[queue].priv = NULL;
 	}
@@ -1163,6 +1999,47 @@ static struct device_attribute gpd_attr = __ATTR_RO(gpd);
 static struct device_attribute start_attr = __ATTR_WO(start);
 static struct device_attribute stop_attr = __ATTR_WO(stop);
 static struct device_attribute tx_test_attr = __ATTR_WO(tx_test);
+static ssize_t query_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct md1_cldma *c = dev_get_drvdata(dev);
+	int len = 0;
+	int i;
+
+	if (!c->have_query)
+		return sysfs_emit(buf, "no query\n");
+
+	len += sysfs_emit_at(buf, len, "len=%d\n", c->q_len);
+	for (i = 0; i < c->q_len / 4; i++) {
+		if (i && !(i % 8))
+			len += sysfs_emit_at(buf, len, "\n");
+		len += sysfs_emit_at(buf, len, " %08x",
+				     ((u32 *)c->q_raw)[i]);
+	}
+	len += sysfs_emit_at(buf, len, "\nfeatures:");
+	for (i = 0; i < 64; i++) {
+		if (i && !(i % 16))
+			len += sysfs_emit_at(buf, len, "\n");
+		len += sysfs_emit_at(buf, len, " %02x", c->q_features[i]);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t resend_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct md1_cldma *c = dev_get_drvdata(dev);
+
+	if (!c->have_query)
+		return -ENODATA;
+	md1_send_runtime_data(c->q_features);
+	return count;
+}
+
+static struct device_attribute query_attr = __ATTR_RO(query);
+static struct device_attribute resend_attr = __ATTR_WO(resend);
+
 static struct device_attribute boot_attr = __ATTR_WO(boot);
 
 static struct attribute *md1_cldma_attrs[] = {
@@ -1174,6 +2051,8 @@ static struct attribute *md1_cldma_attrs[] = {
 	&stop_attr.attr,
 	&tx_test_attr.attr,
 	&boot_attr.attr,
+	&query_attr.attr,
+	&resend_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(md1_cldma);
@@ -1262,6 +2141,13 @@ static int md1_cldma_probe(struct platform_device *pdev)
 
 	c->rx_hook[0].cb = md1_ctrl_debug_cb;
 	c->rx_hook[0].priv = c;
+	for (i = 1; i < CLDMA_QUEUE_NUM; i++) {
+		c->rx_hook[i].cb = md1_rx_log_cb;
+		c->rx_hook[i].priv = c;
+	}
+	/* Queue 1 carries UART2 (AT), RPC and others: demultiplex it. */
+	c->rx_hook[1].cb = md1_q1_demux_cb;
+	c->rx_hook[1].priv = c;
 
 	platform_set_drvdata(pdev, c);
 	md1_cldma_ctrl = c;
