@@ -90,7 +90,6 @@
 #define MDL1A0_LEN		0x200
 #define PSMCU_MISC_BASE		0x20200000
 #define INFRA_AO_BASE		0x10001000
-#define KERN_EMI_BASE		0x40000000
 
 #define R_CLKSEL_CTL		0x0024
 #define R_FLEXCKGEN_SEL0	0x0028
@@ -112,10 +111,23 @@
 #define MD_PLL_MAGIC_NUM	0x67550000
 #define WDT_MD_MODE_KEY		0x55000008
 #define L1_WDT_MD_MODE_KEY	0x00002200
-#define MD1_BANK0_MAP0		0x300
-#define MD1_BANK0_MAP1		0x304
-#define MD1_BANK4_MAP0		0x310
-#define MD1_BANK4_MAP1		0x314
+
+/* Layout reserved and programmed by LK (stock dmesg):
+ *   ccci_md0    : 0x8c000000 - 0x92ffffff (0x7000000)
+ *   ccci_share  : 0x96000000 - 0x9614ffff (0x150000)
+ * LK also loads the firmware and sets MD1_BANK0/4_MAP, so the kernel must
+ * not reload the image nor reprogram the remap.  MD view of the shared
+ * memory starts at 0x40000000 (smem_offset_AP_to_MD = 0x56000000). */
+#define MD1_MD_IMAGE_BASE	0x8c000000
+#define MD1_MD_IMAGE_SIZE	0x7000000
+#define MD1_SMEM_BASE		0x96000000
+#define MD1_SMEM_SIZE		0x150000
+#define MD1_SMEM_MD_VIEW	0x40000000
+#define MD1_SMEM_EXC_OFFSET	0x00000
+#define MD1_SMEM_EXC_SIZE	0x10000
+#define MD1_SMEM_RT_OFFSET	0x10000
+#define MD1_SMEM_RT_AP_SIZE	0x800
+#define MD1_SMEM_RT_MD_SIZE	0x800
 
 extern int md1_image_load(void);
 extern phys_addr_t md1_image_base(void);
@@ -478,7 +490,8 @@ static void md1_send_runtime_data(const u8 *md_features)
 	struct md1_ccci_header *h;
 	struct md1_ap_query *q;
 	struct sk_buff *skb;
-	u8 *rt = md1_image_virt();
+	u8 *rt = NULL;
+	void *smem = NULL;
 	size_t len = sizeof(*h) + sizeof(*q);
 	int i;
 
@@ -497,20 +510,27 @@ static void md1_send_runtime_data(const u8 *md_features)
 	q->head_pattern = 0x43434349; /* AP_FEATURE_QUERY_PATTERN */
 	q->tail_pattern = 0x43434349;
 	q->share_memory_support = 1;
-	/* Stock: smem_region(0x200000) = exception 0x10000 + runtime 0x1000
-	 * at MD view 0x04000000. */
-	q->ap_runtime_data_addr = 0x04010000;
-	q->ap_runtime_data_size = 0x800;
-	q->md_runtime_data_addr = 0x04010800;
-	q->md_runtime_data_size = 0x800;
-	q->set_md_mpu_start_addr = 0x04000000;
-	q->set_md_mpu_total_size = 0x200000;
+	/* Real shared memory that LK reserved and mapped for MD1. */
+	q->ap_runtime_data_addr = MD1_SMEM_MD_VIEW + MD1_SMEM_RT_OFFSET;
+	q->ap_runtime_data_size = MD1_SMEM_RT_AP_SIZE;
+	q->md_runtime_data_addr = MD1_SMEM_MD_VIEW + MD1_SMEM_RT_OFFSET +
+				  MD1_SMEM_RT_AP_SIZE;
+	q->md_runtime_data_size = MD1_SMEM_RT_MD_SIZE;
+	q->set_md_mpu_start_addr = MD1_SMEM_MD_VIEW;
+	q->set_md_mpu_total_size = MD1_SMEM_SIZE;
 
-	if (!md_features)
+	if (!md_features) {
+		md1_cldma_send_skb(0, skb, HZ);
 		return;
-	if (rt) {
-		rt += 0x04010000; /* AP runtime data at MD view 0x04010000 */
-		memset(rt, 0, 0x800);
+	}
+
+	smem = memremap(MD1_SMEM_BASE, MD1_SMEM_SIZE, MEMREMAP_WC);
+	if (smem) {
+		rt = (u8 *)smem + MD1_SMEM_RT_OFFSET;
+		memset(rt, 0, MD1_SMEM_RT_AP_SIZE);
+	} else {
+		pr_warn("md1_cldma: cannot map shared memory 0x%x\n",
+			MD1_SMEM_BASE);
 	}
 
 	for (i = 0; i < 64; i++) {
@@ -551,8 +571,17 @@ static void md1_send_runtime_data(const u8 *md_features)
 			struct md1_runtime_shm *s = (void *)data;
 
 			f.data_len = sizeof(*s);
-			s->addr = (i == 13) ? 0 : (i == 1 ? 0x04000000 : 0x04200000);
-			s->size = (i == 13) ? 0xff5904 : (i == 1 ? 0x10000 : 0x200000);
+			if (i == 1) {
+				s->addr = MD1_SMEM_MD_VIEW + MD1_SMEM_EXC_OFFSET;
+				s->size = MD1_SMEM_EXC_SIZE;
+			} else if (i == 13) {
+				s->addr = MD1_MD_IMAGE_BASE;
+				s->size = MD1_MD_IMAGE_SIZE;
+			} else {
+				/* no MD3 / md1-md3 region on this device */
+				s->addr = 0;
+				s->size = 0;
+			}
 			break;
 		}
 		case 5: /* HIF_DMA_REMAP */
@@ -587,6 +616,8 @@ static void md1_send_runtime_data(const u8 *md_features)
 	}
 
 	pr_info("md1_cldma: sending runtime data v2 (%zu bytes)\n", len);
+	if (smem)
+		memunmap(smem);
 	md1_cldma_send_skb(0, skb, HZ);
 }
 
@@ -909,57 +940,14 @@ out:
 	if (dcm) iounmap(dcm);
 }
 
-static void md1_set_mem_remap(phys_addr_t base, size_t size)
-{
-	void __iomem *infra = ioremap(INFRA_AO_BASE, 0x1000);
-	u32 des, invalid, bank0[2], bank4[2];
-	u64 smem_offset = 0x04000000; /* shared memory is 64 MiB into the MD image region */
-	u64 remainder;
-
-	if (!infra)
-		return;
-	/* is_4g_memory_size_support() == 0 on MT6755 */
-	des = (u32)(base - KERN_EMI_BASE);
-	invalid = (u32)ALIGN(base + size + smem_offset, 0x2000000);
-
-	bank0[0] = ((des >> 24) | 0x1) & 0xff;
-	bank0[0] += (((des + 0x2000000 * 1) >> 16) | (1 << 8)) & 0xff00;
-	bank0[0] += (((des + 0x2000000 * 2) >> 8) | (1 << 16)) & 0xff0000;
-	bank0[0] += (((des + 0x2000000 * 3) >> 0) | (1 << 24)) & 0xff000000;
-	bank0[1] = (((des + 0x2000000 * 4) >> 24) | 0x1) & 0xff;
-	bank0[1] += (((des + 0x2000000 * 5) >> 16) | (1 << 8)) & 0xff00;
-	bank0[1] += (((des + 0x2000000 * 6) >> 8) | (1 << 16)) & 0xff0000;
-	bank0[1] += (((des + 0x2000000 * 7) >> 0) | (1 << 24)) & 0xff000000;
-
-	remainder = smem_offset % 0x2000000;
-	{
-		u32 sdes = (u32)((base + (smem_offset - remainder)) - KERN_EMI_BASE);
-
-		bank4[0] = ((sdes >> 24) | 0x1) & 0xff;
-		bank4[0] += (((sdes + 0x2000000 * 1) >> 16) | (1 << 8)) & 0xff00;
-		bank4[0] += (((sdes + 0x2000000 * 2) >> 8) | (1 << 16)) & 0xff0000;
-		bank4[0] += (((sdes + 0x2000000 * 3) >> 0) | (1 << 24)) & 0xff000000;
-		bank4[1] = (((sdes + 0x2000000 * 4) >> 24) | 0x1) & 0xff;
-		bank4[1] += (((invalid + 0x2000000 * 5) >> 16) | (1 << 8)) & 0xff00;
-		bank4[1] += (((invalid + 0x2000000 * 6) >> 8) | (1 << 16)) & 0xff0000;
-		bank4[1] += (((invalid + 0x2000000 * 7) >> 0) | (1 << 24)) & 0xff000000;
-	}
-
-	writel(bank0[0], infra + MD1_BANK0_MAP0);
-	writel(bank0[1], infra + MD1_BANK0_MAP1);
-	writel(bank4[0], infra + MD1_BANK4_MAP0);
-	writel(bank4[1], infra + MD1_BANK4_MAP1);
-	iounmap(infra);
-}
-
 static int md1_boot_modem(struct md1_cldma *c)
 {
 	void __iomem *bpi, *rgu, *l1rgu, *bootvec;
-	int ret;
 
-	ret = md1_image_load();
-	if (ret)
-		return ret;
+	/* LK already loaded the MD1 image and programmed the bank remap
+	 * (ccci_md0 at 0x8c000000, ccci_share_mem at 0x96000000).  Touching
+	 * either from here would fight the bootloader, so only the power-on
+	 * tail is repeated: PMIC, PLL, WDT keys and the boot vector. */
 
 	/* Stock md_cd_power_on() BPI setting. */
 	bpi = ioremap(0x1021f600, 0x20);
@@ -971,7 +959,6 @@ static int md1_boot_modem(struct md1_cldma *c)
 
 	md1_pll_on(c);
 	md1_set_md_pll();
-	md1_set_mem_remap(md1_image_base(), md1_image_size());
 
 	rgu = ioremap(MD_RGU_BASE, 0x40);
 	l1rgu = ioremap(L1_RGU_BASE, 0x40);
