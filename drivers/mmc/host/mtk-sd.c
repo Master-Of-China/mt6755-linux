@@ -469,6 +469,10 @@ struct msdc_host {
 	bool hs400_tuning;	/* hs400 mode online tuning */
 	bool internal_cd;	/* Use internal card-detect logic */
 	bool cqhci;		/* support eMMC hw cmdq */
+	bool edges_valid;	/* cmd/rdata/wdata edge properties present */
+	u32 cmd_edge;		/* 0 = rising, 1 = falling */
+	u32 rdata_edge;
+	u32 wdata_edge;
 	struct msdc_save_para save_para; /* used when gate HCLK */
 	struct msdc_tune_para def_tune_para; /* default tune setting */
 	struct msdc_tune_para saved_tune_para; /* tune result of CMD21/CMD19 */
@@ -1813,6 +1817,20 @@ static void msdc_init_hw(struct msdc_host *host)
 	/* Configure to default data timeout */
 	sdr_set_field(host->base + SDC_CFG, SDC_CFG_DTOC, 3);
 
+	if (host->edges_valid) {
+		u32 iocon = readl(host->base + MSDC_IOCON);
+
+		iocon &= ~(MSDC_IOCON_RSPL | MSDC_IOCON_DSPL |
+			   MSDC_IOCON_W_DSPL);
+		if (host->cmd_edge)
+			iocon |= MSDC_IOCON_RSPL;
+		if (host->rdata_edge)
+			iocon |= MSDC_IOCON_DSPL;
+		if (host->wdata_edge)
+			iocon |= MSDC_IOCON_W_DSPL;
+		writel(iocon, host->base + MSDC_IOCON);
+	}
+
 	host->def_tune_para.iocon = readl(host->base + MSDC_IOCON);
 	host->saved_tune_para.iocon = readl(host->base + MSDC_IOCON);
 	if (host->top_base) {
@@ -2608,6 +2626,20 @@ static void msdc_of_property_parse(struct platform_device *pdev,
 		host->cqhci = true;
 	else
 		host->cqhci = false;
+
+	/*
+	 * Some boards need non-default sampling edges (the M5 Note SD slot
+	 * samples command responses and read data on the falling edge).
+	 * If any of the three properties is present, program IOCON from
+	 * them instead of relying on the bootloader.
+	 */
+	if (!of_property_read_u32(pdev->dev.of_node, "mediatek,cmd-edge",
+				  &host->cmd_edge) &&
+	    !of_property_read_u32(pdev->dev.of_node, "mediatek,rdata-edge",
+				  &host->rdata_edge) &&
+	    !of_property_read_u32(pdev->dev.of_node, "mediatek,wdata-edge",
+				  &host->wdata_edge))
+		host->edges_valid = true;
 }
 
 static int msdc_of_clock_parse(struct platform_device *pdev,

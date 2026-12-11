@@ -145,6 +145,29 @@ properties:
     minimum: 0
     maximum: 31
 
+  mediatek,cmd-edge:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Command response sampling edge. 0 samples on the rising edge, 1 on
+      the falling edge.  If present, the host IOCON register is
+      programmed from the edge properties instead of relying on the
+      bootloader defaults.
+    enum: [0, 1]
+
+  mediatek,rdata-edge:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Read data sampling edge. 0 samples on the rising edge, 1 on the
+      falling edge.
+    enum: [0, 1]
+
+  mediatek,wdata-edge:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Write CRC status sampling edge. 0 samples on the rising edge, 1 on
+      the falling edge.
+    enum: [0, 1]
+
   mediatek,latch-ck:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
