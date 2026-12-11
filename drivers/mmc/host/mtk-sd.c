@@ -473,6 +473,7 @@ struct msdc_host {
 	u32 cmd_edge;		/* 0 = rising, 1 = falling */
 	u32 rdata_edge;
 	u32 wdata_edge;
+	bool system_resume;	/* resuming from system sleep (card re-init) */
 	struct msdc_save_para save_para; /* used when gate HCLK */
 	struct msdc_tune_para def_tune_para; /* default tune setting */
 	struct msdc_tune_para saved_tune_para; /* tune result of CMD21/CMD19 */
@@ -3034,7 +3035,16 @@ static int __maybe_unused msdc_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	msdc_restore_reg(host);
+	/*
+	 * On system resume the card bus is re-initialized by the MMC core:
+	 * mmc_sd_resume() powers the card up and runs the full init/tuning
+	 * again.  Restoring the pre-suspend tuning registers here would
+	 * overwrite the fresh tuning and make UHS reads time out.  Runtime
+	 * PM resume (autosuspend) still needs the saved registers because
+	 * the card stays configured in that case.
+	 */
+	if (!host->system_resume)
+		msdc_restore_reg(host);
 
 	if (sdio_irq_claimed(mmc) && host->pins_eint) {
 		pinctrl_select_state(host->pinctrl, host->pins_uhs);
@@ -3065,18 +3075,27 @@ static int __maybe_unused msdc_suspend(struct device *dev)
 	if (sdio_irq_claimed(mmc) && host->pins_eint)
 		pm_runtime_get_noresume(dev);
 
-	return pm_runtime_force_suspend(dev);
+	host->system_resume = true;
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		host->system_resume = false;
+
+	return ret;
 }
 
 static int __maybe_unused msdc_resume(struct device *dev)
 {
 	struct mmc_host *mmc = dev_get_drvdata(dev);
 	struct msdc_host *host = mmc_priv(mmc);
+	int ret;
 
 	if (sdio_irq_claimed(mmc) && host->pins_eint)
 		pm_runtime_put_noidle(dev);
 
-	return pm_runtime_force_resume(dev);
+	ret = pm_runtime_force_resume(dev);
+	host->system_resume = false;
+
+	return ret;
 }
 
 static const struct dev_pm_ops msdc_dev_pm_ops = {
