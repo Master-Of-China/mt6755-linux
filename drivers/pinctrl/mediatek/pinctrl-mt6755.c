@@ -87,15 +87,32 @@ static const char * const mt6755_pinctrl_register_base_names[] = {
 };
 
 /*
- * MSDC1 pads live in IOCFG_0 at 0x10002000.  Their pull fields are 3 bits
- * wide, one field every 4 bits, starting with CMD at bit 0:
- *   CMD, CLK, DAT0, DAT1, DAT2, DAT3 (pins 32, 30, 33, 35, 34, 31 by GPIO
- *   number).  The stock driver uses 0x2 for 50k pull-up, 0x6 for 50k
- *   pull-down and 0x4 for "no pull" (msdc_pin_config_by_id()).
+ * MSDC1 pads live in IOCFG_0 at 0x10002000.  The pull fields are 3 bits
+ * wide, one field every 4 bits, but they are ordered by *signal*, not by
+ * GPIO number:
+ *
+ *   bits  0..2  CMD   (GPIO32)
+ *   bits  4..6  CLK   (GPIO30)
+ *   bits  8..10 DAT0  (GPIO33)
+ *   bits 12..14 DAT1  (GPIO35)
+ *   bits 16..18 DAT2  (GPIO34)
+ *   bits 20..22 DAT3  (GPIO31)
+ *
+ * The stock driver uses 0x2 for 50k pull-up, 0x6 for 50k pull-down and
+ * 0x4 for "no pull" (msdc_pin_config_by_id()).
  */
 #define MT6755_IOCFG_MSDC1_PUPD	0x0c0
 #define MT6755_IOCFG_MSDC1_PIN_FIRST	30
 #define MT6755_IOCFG_MSDC1_PIN_LAST	35
+
+static const u8 mt6755_msdc1_pupd_shift[] = {
+	[30] = 4,	/* CLK */
+	[31] = 20,	/* DAT3 */
+	[32] = 0,	/* CMD */
+	[33] = 8,	/* DAT0 */
+	[34] = 16,	/* DAT2 */
+	[35] = 12,	/* DAT1 */
+};
 
 static int mt6755_msdc1_bias_set_combo(struct mtk_pinctrl *hw,
 				       const struct mtk_pin_desc *desc,
@@ -116,7 +133,7 @@ static int mt6755_msdc1_bias_set_combo(struct mtk_pinctrl *hw,
 	else
 		val = 6;		/* 50k pull-down */
 
-	shift = (pin - MT6755_IOCFG_MSDC1_PIN_FIRST) * 4;
+	shift = mt6755_msdc1_pupd_shift[pin];
 	tmp = readl(reg);
 	tmp = (tmp & ~(GENMASK(2, 0) << shift)) | (val << shift);
 	writel(tmp, reg);
@@ -136,7 +153,7 @@ static int mt6755_msdc1_bias_get_combo(struct mtk_pinctrl *hw,
 	    pin > MT6755_IOCFG_MSDC1_PIN_LAST)
 		return -ENOTSUPP;
 
-	val = (readl(reg) >> ((pin - MT6755_IOCFG_MSDC1_PIN_FIRST) * 4)) &
+	val = (readl(reg) >> mt6755_msdc1_pupd_shift[pin]) &
 	      GENMASK(2, 0);
 
 	if (val == 2) {
