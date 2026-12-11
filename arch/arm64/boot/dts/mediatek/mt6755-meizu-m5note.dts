@@ -347,7 +347,13 @@
 		no-1-8-v;
 		no-sdio;
 		no-mmc;
-		cd-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+		/* Stock msdc1_hw: command response and read data are sampled
+		 * on the falling edge (1); write CRC on the falling edge. */
+		mediatek,cmd-edge = <1>;
+		mediatek,rdata-edge = <1>;
+		mediatek,wdata-edge = <1>;
+		/* Stock DTB uses the raw (active-high) level: high = card. */
+		cd-gpios = <&pio 3 GPIO_ACTIVE_HIGH>;
 		vmmc-supply = <&mt6351_vmch>;
 		vqmmc-supply = <&mt6351_vmc>;
 		status = "okay";
