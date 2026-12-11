@@ -259,6 +259,20 @@ pwrap: pwrap@1000d000 {
 				regulator-min-microvolt = <1000000>;
 				regulator-max-microvolt = <1810000>;
 			};
+
+			/* microSD (msdc1): VMCH is card power, VMC is the
+			 * card I/O rail.  Stock DTB: ldo_vmch/ldo_vmc. */
+			mt6351_vmch: ldo_vmch {
+				regulator-name = "vmch";
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6351_vmc: ldo_vmc {
+				regulator-name = "vmc";
+				regulator-min-microvolt = <2900000>;
+				regulator-max-microvolt = <2900000>;
+			};
 		};
 
     };
@@ -281,8 +295,10 @@ pwrap: pwrap@1000d000 {
 
 	pio: pinctrl@10005000 {
 		compatible = "mediatek,mt6755-pinctrl";
-		reg = <0 0x10005000 0 0x1000>, <0 0x1000b000 0 0x1000>;
-		reg-names = "gpio", "eint";
+		reg = <0 0x10005000 0 0x1000>,
+		      <0 0x1000b000 0 0x1000>,
+		      <0 0x10002000 0 0x1000>;
+		reg-names = "gpio", "eint", "iocfg";
 		gpio-controller;
 		#gpio-cells = <2>;
 		gpio-ranges = <&pio 0 0 190>;

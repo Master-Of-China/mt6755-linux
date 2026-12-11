@@ -45,6 +45,12 @@ static const int mt6351_vgp3_voltages[] = {
 	1000000, 1050000, 1100000, 1220000, 1300000, 1500000, 1800000, 1810000,
 };
 
+/* microSD card power (msdc1 vmmc).  VMCH_VOSEL is a single bit: 0 = 3.0 V,
+ * 1 = 3.3 V (vendor pmic.c mt6351_VMCH_voltages[]). */
+static const int mt6351_vmch_voltages[] = {
+	3000000, 3300000,
+};
+
 static const struct regulator_ops mt6351_fixed_ops = {
 	.enable = regulator_enable_regmap,
 	.disable = regulator_disable_regmap,
@@ -86,6 +92,24 @@ static const struct regulator_desc mt6351_ldo_descs[] = {
 			mt6351_vcamio_voltages),
 	MT6351_LDO_DESC("vgp3", "ldo_vgp3", 0x0a80, 0x0afc,
 			mt6351_vgp3_voltages),
+	MT6351_LDO_DESC("vmch", "ldo_vmch", 0x0a2e, 0x0ace,
+			mt6351_vmch_voltages),
+};
+
+/* microSD I/O rail (msdc1 vqmmc).  On the M5 Note LK leaves VMC at 2.9 V,
+ * which is inside the SD 3.3 V signalling window.  Keep it fixed: the
+ * board does not use UHS-I 1.8 V signalling yet. */
+static const struct regulator_desc mt6351_vmc_desc = {
+	.name = "vmc",
+	.of_match = "ldo_vmc",
+	.ops = &mt6351_fixed_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = 1,
+	.fixed_uV = 2900000,
+	.enable_reg = 0x0aaa,
+	.enable_mask = BIT(1),
+	.enable_time = 44,
 };
 
 static const struct regulator_desc mt6351_vldo28_desc = {
@@ -118,6 +142,11 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 				     "failed to register vldo28\n");
+
+	rdev = devm_regulator_register(&pdev->dev, &mt6351_vmc_desc, &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+				     "failed to register vmc\n");
 
 	for (i = 0; i < ARRAY_SIZE(mt6351_ldo_descs); i++) {
 		rdev = devm_regulator_register(&pdev->dev,

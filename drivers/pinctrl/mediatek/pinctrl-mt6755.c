@@ -83,7 +83,75 @@ static const struct mtk_pin_reg_calc mt6755_reg_cals[PINCTRL_PIN_REG_MAX] = {
 
 static const char * const mt6755_pinctrl_register_base_names[] = {
 	"gpio",
+	"iocfg",
 };
+
+/*
+ * MSDC1 pads live in IOCFG_0 at 0x10002000.  Their pull fields are 3 bits
+ * wide, one field every 4 bits, starting with CMD at bit 0:
+ *   CMD, CLK, DAT0, DAT1, DAT2, DAT3 (pins 32, 30, 33, 35, 34, 31 by GPIO
+ *   number).  The stock driver uses 0x2 for 50k pull-up, 0x6 for 50k
+ *   pull-down and 0x4 for "no pull" (msdc_pin_config_by_id()).
+ */
+#define MT6755_IOCFG_MSDC1_PUPD	0x0c0
+#define MT6755_IOCFG_MSDC1_PIN_FIRST	30
+#define MT6755_IOCFG_MSDC1_PIN_LAST	35
+
+static int mt6755_msdc1_bias_set_combo(struct mtk_pinctrl *hw,
+				       const struct mtk_pin_desc *desc,
+				       u32 pullup, u32 arg)
+{
+	void __iomem *reg = hw->base[1] + MT6755_IOCFG_MSDC1_PUPD;
+	unsigned int pin = desc->number;
+	u32 shift, val, tmp;
+
+	if (pin < MT6755_IOCFG_MSDC1_PIN_FIRST ||
+	    pin > MT6755_IOCFG_MSDC1_PIN_LAST)
+		return -ENOTSUPP;
+
+	if (pullup)
+		val = 2;		/* 50k pull-up */
+	else if (arg == MTK_DISABLE)
+		val = 4;		/* high-Z */
+	else
+		val = 6;		/* 50k pull-down */
+
+	shift = (pin - MT6755_IOCFG_MSDC1_PIN_FIRST) * 4;
+	tmp = readl(reg);
+	tmp = (tmp & ~(GENMASK(2, 0) << shift)) | (val << shift);
+	writel(tmp, reg);
+
+	return 0;
+}
+
+static int mt6755_msdc1_bias_get_combo(struct mtk_pinctrl *hw,
+				       const struct mtk_pin_desc *desc,
+				       u32 *pullup, u32 *arg)
+{
+	void __iomem *reg = hw->base[1] + MT6755_IOCFG_MSDC1_PUPD;
+	unsigned int pin = desc->number;
+	u32 val;
+
+	if (pin < MT6755_IOCFG_MSDC1_PIN_FIRST ||
+	    pin > MT6755_IOCFG_MSDC1_PIN_LAST)
+		return -ENOTSUPP;
+
+	val = (readl(reg) >> ((pin - MT6755_IOCFG_MSDC1_PIN_FIRST) * 4)) &
+	      GENMASK(2, 0);
+
+	if (val == 2) {
+		*pullup = 1;
+		*arg = 1;
+	} else if (val == 6) {
+		*pullup = 0;
+		*arg = 1;
+	} else {
+		*pullup = 0;
+		*arg = MTK_DISABLE;
+	}
+
+	return 0;
+}
 
 /*
  * 160 EINTs in 5 banks of 32 (stock DTB: max_eint_num = 0xa0). port_mask is
@@ -106,6 +174,8 @@ static const struct mtk_pin_soc mt6755_data = {
 	.gpio_m = 0,
 	.base_names = mt6755_pinctrl_register_base_names,
 	.nbase_names = ARRAY_SIZE(mt6755_pinctrl_register_base_names),
+	.bias_set_combo = mt6755_msdc1_bias_set_combo,
+	.bias_get_combo = mt6755_msdc1_bias_get_combo,
 };
 
 static const struct of_device_id mt6755_pinctrl_of_match[] = {

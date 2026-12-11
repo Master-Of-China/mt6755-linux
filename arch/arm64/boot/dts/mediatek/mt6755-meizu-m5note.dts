@@ -7,6 +7,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/mt6755-pinfunc.h>
 #include "mt6755.dtsi"
 #include "mt6755-meizu-m5note-display.dtsi"
 
@@ -312,6 +313,63 @@
 
 &mmc0 {
 	vmmc-supply = <&reg_emmc_3v3>;
+};
+
+/* microSD (msdc1): LK already muxes GPIO30-35 and selects the 200 MHz
+ * source.  Card detect is GPIO3, active low (high = no card).  Card power
+ * is VMCH, the card I/O rail is VMC.  UHS is left out for now: with
+ * no-1-8-v the core stops at SD high-speed. */
+/ {
+	msdc1_src: clock-msdc1-src {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000000>;
+	};
+
+	msdc1_hclk: clock-msdc1-hclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
+	mmc1: mmc@11240000 {
+		compatible = "mediatek,mt8173-mmc";
+		reg = <0x0 0x11240000 0x0 0x1000>;
+		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&msdc1_src>, <&msdc1_hclk>;
+		clock-names = "source", "hclk";
+		pinctrl-names = "default", "state_uhs";
+		pinctrl-0 = <&mmc1_pins_default>;
+		pinctrl-1 = <&mmc1_pins_default>;
+		bus-width = <4>;
+		max-frequency = <50000000>;
+		cap-sd-highspeed;
+		no-1-8-v;
+		no-sdio;
+		no-mmc;
+		cd-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+		vmmc-supply = <&mt6351_vmch>;
+		vqmmc-supply = <&mt6351_vmc>;
+		status = "okay";
+	};
+};
+
+&pio {
+	mmc1_pins_default: mmc1-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO32__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO33__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO35__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO34__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO31__FUNC_MSDC1_DAT3>;
+			bias-pull-up;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO30__FUNC_MSDC1_CLK>;
+			bias-pull-down;
+		};
+	};
 };
 
 /* USB (SSUSB/mtu3) только в режиме устройства; такты и питание: LK уже включил */
