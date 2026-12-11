@@ -402,6 +402,10 @@ struct mtk_mmc_compatible {
 	bool enhance_rx;
 	bool support_64g;
 	bool use_internal_cd;
+	/* Optional board/SoC-specific PATCH_BIT values (0 = driver default) */
+	u32 patch_bit0;
+	u32 patch_bit1;
+	u32 patch_bit2;
 };
 
 struct msdc_tune_para {
@@ -598,6 +602,25 @@ static const struct mtk_mmc_compatible mt8173_compat = {
 	.support_64g = false,
 };
 
+/* MT6755 uses the MT8173-style controller but the stock vendor driver
+ * programs different PATCH_BIT values; without them SDR104 reads time
+ * out even though commands and writes work. */
+static const struct mtk_mmc_compatible mt6755_compat = {
+	.clk_div_bits = 12,
+	.recheck_sdio_irq = true,
+	.hs400_tune = true,
+	.pad_tune_reg = MSDC_PAD_TUNE,
+	.async_fifo = false,
+	.data_tune = false,
+	.busy_check = false,
+	.stop_clk_fix = false,
+	.enhance_rx = false,
+	.support_64g = false,
+	.patch_bit0 = 0x403c000f,
+	.patch_bit1 = 0xfffe00c0,
+	.patch_bit2 = 0x1680180d,
+};
+
 static const struct mtk_mmc_compatible mt8183_compat = {
 	.clk_div_bits = 12,
 	.recheck_sdio_irq = false,
@@ -627,6 +650,7 @@ static const struct of_device_id msdc_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-mmc", .data = &mt2712_compat},
 	{ .compatible = "mediatek,mt6779-mmc", .data = &mt6779_compat},
 	{ .compatible = "mediatek,mt6795-mmc", .data = &mt6795_compat},
+	{ .compatible = "mediatek,mt6755-mmc", .data = &mt6755_compat},
 	{ .compatible = "mediatek,mt7620-mmc", .data = &mt7620_compat},
 	{ .compatible = "mediatek,mt7622-mmc", .data = &mt7622_compat},
 	{ .compatible = "mediatek,mt7986-mmc", .data = &mt7986_compat},
@@ -1505,6 +1529,37 @@ static int msdc_ops_switch_volt(struct mmc_host *mmc, struct mmc_ios *ios)
 			pinctrl_select_state(host->pinctrl, host->pins_uhs);
 		else
 			pinctrl_select_state(host->pinctrl, host->pins_default);
+
+		/*
+		 * MT6755 needs the controller's 1.8 V detection sequence:
+		 * assert BV18SDT after the pull-ups are in place, wait for
+		 * the controller to clear it, and verify BV18PSS.  Without
+		 * this the card runs at 1.8 V but the pad/read path is
+		 * marginal (SDR104 tuning and data reads fail).
+		 */
+		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180) {
+			u32 status;
+			int i;
+
+			mdelay(10);
+			sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_BV18SDT);
+			for (i = 0; i < 5000; i++) {
+				status = readl(host->base + MSDC_CFG);
+				if (!(status & MSDC_CFG_BV18SDT))
+					break;
+				mdelay(1);
+			}
+			if (i >= 5000) {
+				dev_err(host->dev, "1.8V switch timeout\n");
+				return -ETIMEDOUT;
+			}
+			if (!(status & MSDC_CFG_BV18PSS)) {
+				dev_err(host->dev,
+					"1.8V power not stable (cfg=0x%x)\n",
+					status);
+				return -EIO;
+			}
+		}
 	}
 	return 0;
 }
@@ -1817,6 +1872,14 @@ static void msdc_init_hw(struct msdc_host *host)
 
 	/* Configure to default data timeout */
 	sdr_set_field(host->base + SDC_CFG, SDC_CFG_DTOC, 3);
+
+	/* MT6755 needs the vendor PATCH_BIT values for reliable SDR104
+	 * reads; the generic MT8173 values cause cmd25 data timeouts. */
+	if (host->dev_comp->patch_bit0) {
+		writel(host->dev_comp->patch_bit0, host->base + MSDC_PATCH_BIT);
+		writel(host->dev_comp->patch_bit1, host->base + MSDC_PATCH_BIT1);
+		writel(host->dev_comp->patch_bit2, host->base + MSDC_PATCH_BIT2);
+	}
 
 	if (host->edges_valid) {
 		u32 iocon = readl(host->base + MSDC_IOCON);

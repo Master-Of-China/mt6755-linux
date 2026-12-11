@@ -333,7 +333,7 @@
 	};
 
 	mmc1: mmc@11240000 {
-		compatible = "mediatek,mt8173-mmc";
+		compatible = "mediatek,mt6755-mmc", "mediatek,mt8173-mmc";
 		reg = <0x0 0x11240000 0x0 0x1000>;
 		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_LOW>;
 		clocks = <&msdc1_src>, <&msdc1_hclk>;
