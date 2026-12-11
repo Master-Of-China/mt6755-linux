@@ -51,6 +51,14 @@ static const int mt6351_vmch_voltages[] = {
 	3000000, 3300000,
 };
 
+/* microSD I/O rail (msdc1 vqmmc).  The selector is the raw 3-bit VOSEL
+ * value; the generic MT6351 table is used by the stock kernel:
+ * 1.8 V = 3, 2.9 V = 5, 3.0 V = 6, 3.3 V = 7. */
+static const int mt6351_vmc_voltages[] = {
+	1200000, 1300000, 1500000, 1800000,
+	2000000, 2900000, 3000000, 3300000,
+};
+
 static const struct regulator_ops mt6351_fixed_ops = {
 	.enable = regulator_enable_regmap,
 	.disable = regulator_disable_regmap,
@@ -96,20 +104,21 @@ static const struct regulator_desc mt6351_ldo_descs[] = {
 			mt6351_vmch_voltages),
 };
 
-/* microSD I/O rail (msdc1 vqmmc).  On the M5 Note LK leaves VMC at 2.9 V,
- * which is inside the SD 3.3 V signalling window.  Keep it fixed: the
- * board does not use UHS-I 1.8 V signalling yet. */
+/* microSD I/O rail (msdc1 vqmmc).  VMC is variable so the MMC core can
+ * switch the bus to 1.8 V for UHS-I. */
 static const struct regulator_desc mt6351_vmc_desc = {
 	.name = "vmc",
 	.of_match = "ldo_vmc",
-	.ops = &mt6351_fixed_ops,
+	.ops = &mt6351_ldo_ops,
 	.type = REGULATOR_VOLTAGE,
 	.owner = THIS_MODULE,
-	.n_voltages = 1,
-	.fixed_uV = 2900000,
+	.n_voltages = ARRAY_SIZE(mt6351_vmc_voltages),
+	.volt_table = mt6351_vmc_voltages,
 	.enable_reg = 0x0aaa,
 	.enable_mask = BIT(1),
 	.enable_time = 44,
+	.vsel_reg = 0x0ae2,
+	.vsel_mask = GENMASK(10, 8),
 };
 
 static const struct regulator_desc mt6351_vldo28_desc = {

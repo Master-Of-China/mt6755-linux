@@ -270,8 +270,8 @@ pwrap: pwrap@1000d000 {
 
 			mt6351_vmc: ldo_vmc {
 				regulator-name = "vmc";
-				regulator-min-microvolt = <2900000>;
-				regulator-max-microvolt = <2900000>;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
 			};
 		};
 

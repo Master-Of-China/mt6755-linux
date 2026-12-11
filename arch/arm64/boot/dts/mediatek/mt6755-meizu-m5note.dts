@@ -340,11 +340,14 @@
 		clock-names = "source", "hclk";
 		pinctrl-names = "default", "state_uhs";
 		pinctrl-0 = <&mmc1_pins_default>;
-		pinctrl-1 = <&mmc1_pins_default>;
+		pinctrl-1 = <&mmc1_pins_uhs>;
 		bus-width = <4>;
-		max-frequency = <50000000>;
+		max-frequency = <200000000>;
 		cap-sd-highspeed;
-		no-1-8-v;
+		sd-uhs-sdr12;
+		sd-uhs-sdr25;
+		sd-uhs-sdr50;
+		sd-uhs-sdr104;
 		no-sdio;
 		no-mmc;
 		/* Stock msdc1_hw: command response and read data are sampled
@@ -362,6 +365,22 @@
 
 &pio {
 	mmc1_pins_default: mmc1-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO32__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO33__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO35__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO34__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO31__FUNC_MSDC1_DAT3>;
+			bias-pull-up;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO30__FUNC_MSDC1_CLK>;
+			bias-pull-down;
+		};
+	};
+
+	mmc1_pins_uhs: mmc1-uhs {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO32__FUNC_MSDC1_CMD>,
 				 <PINMUX_GPIO33__FUNC_MSDC1_DAT0>,
