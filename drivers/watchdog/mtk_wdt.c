@@ -73,6 +73,7 @@ struct mtk_wdt_dev {
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
+	bool sysreset;
 };
 
 struct mtk_wdt_data {
@@ -299,6 +300,8 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
 	if (mtk_wdt->disable_wdt_extrst)
 		reg &= ~WDT_MODE_EXRST_EN;
+	else if (mtk_wdt->sysreset)
+		reg |= WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
@@ -425,6 +428,15 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->wdt_dev.min_timeout = WDT_MIN_TIMEOUT;
 	mtk_wdt->wdt_dev.parent = dev;
 
+	mtk_wdt->disable_wdt_extrst =
+		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
+
+	mtk_wdt->reset_by_toprgu =
+		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
+
+	mtk_wdt->sysreset =
+		of_property_read_bool(dev->of_node, "mediatek,sysreset");
+
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
 	watchdog_set_nowayout(&mtk_wdt->wdt_dev, nowayout);
 	watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 200);
@@ -438,6 +450,18 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (unlikely(err))
 		return err;
 
+	/*
+	 * Our restart handler clears WDT_MODE.EN before issuing SWRST, so a
+	 * fresh kernel starts with the watchdog disabled unless the
+	 * bootloader re-arms it.  Arm it here, before userspace opens
+	 * /dev/watchdog, so a hang during early boot still resets the SoC.
+	 * The userspace daemon takes over as soon as the initramfs starts.
+	 */
+	err = mtk_wdt_start(&mtk_wdt->wdt_dev);
+	if (err)
+		return err;
+	set_bit(WDOG_HW_RUNNING, &mtk_wdt->wdt_dev.status);
+
 	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d)\n",
 		 mtk_wdt->wdt_dev.timeout, nowayout);
 
@@ -448,12 +472,6 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		if (err)
 			return err;
 	}
-
-	mtk_wdt->disable_wdt_extrst =
-		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
-
-	mtk_wdt->reset_by_toprgu =
-		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
 	return 0;
 }
