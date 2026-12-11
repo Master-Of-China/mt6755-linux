@@ -14,6 +14,7 @@
 #include <linux/dmapool.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/syscalls.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -48,6 +49,8 @@
 #define CLDMA_AP_UL_RESUME_CMD		0x0058
 #define CLDMA_AP_UL_STOP_CMD		0x005c
 #define CLDMA_AP_UL_CFG			0x0074
+#define CLDMA_AP_HPQR			0x0118
+#define CLDMA_AP_ADDR_REMAP_FROM	0x0d44
 #define CLDMA_AP_UL_CHECKSUM_EN	0x0140
 #define CLDMA_AP_SO_START_CMD		0x03bc
 #define CLDMA_AP_SO_RESUME_CMD		0x03c0
@@ -62,7 +65,7 @@
 #define CLDMA_AP_CLDMA_IP_BUSY		0x04b4
 
 #define CLDMA_QUEUE_NUM		6
-#define CLDMA_RING_SIZE		16
+#define CLDMA_RING_SIZE		32
 #define CLDMA_PKT_SIZE		2048
 
 #define CLDMA_GPD_FLAG_HWO	0x01
@@ -73,6 +76,7 @@
 #define CLDMA_INT_ERROR		0x00ff0000
 
 #define TQSAR(q)	(CLDMA_AP_UL_START_ADDR_0 + (4 * (q)))
+#define TQSABAK(q)	(0x0804 + (4 * (q))) /* CLDMA_AP_UL_START_ADDR_BK_0 */
 #define RQSAR(q)	(CLDMA_AP_SO_START_ADDR_0 + (4 * (q)))
 
 /* MD1 boot registers, from stock mt6755/cldma_platform.c + modem_reg_base.h */
@@ -122,6 +126,7 @@
  * memory starts at 0x40000000 (smem_offset_AP_to_MD = 0x56000000). */
 #define MD1_MD_IMAGE_BASE	0x8c000000
 #define MD1_MD_IMAGE_SIZE	0x7000000
+#define MD1_MD_IMAGE_PAYLOAD	0x7000000
 #define MD1_SMEM_BASE		0x96000000
 #define MD1_SMEM_SIZE		0x150000
 #define MD1_SMEM_MD_VIEW	0x40000000
@@ -214,6 +219,7 @@ struct md1_cldma {
 	u32 smem_size;
 	unsigned int irq[3];
 	u8 q_raw[128];
+	u16 seq_out[64];
 	int q_len;
 	u8 q_features[64];
 	bool have_query;
@@ -243,11 +249,15 @@ static void md1_hw_reset(struct md1_cldma *c)
 	void __iomem *ao = c->win[W_AO_AP];
 	void __iomem *pdn = c->win[W_PDN_AP];
 
-	/* Stock cldma_reset(): enable AP OUT DMA, split mode, no checksum. */
+	/* Stock cldma_reset(): enable AP OUT DMA, split mode, no checksum,
+	 * no high priority queue, and the MD_CACHE_TO_NONECACHE remap that
+	 * MT6755 enables unconditionally. */
 	writel(readl(ao + CLDMA_AP_SO_CFG) | 0x5, ao + CLDMA_AP_SO_CFG);
 	writel(readl(ao + CLDMA_AP_BUS_CFG) | 0x2, ao + CLDMA_AP_BUS_CFG);
+	writel(0, pdn + CLDMA_AP_HPQR);
 	writel(0, pdn + CLDMA_AP_UL_CHECKSUM_EN);
 	writel(0, ao + CLDMA_AP_SO_CHECKSUM_EN);
+	writel(0xf0000000, ao + CLDMA_AP_ADDR_REMAP_FROM);
 }
 
 static int md1_ring_alloc(struct md1_cldma *c, struct md1_ring *ring, bool tx,
@@ -489,7 +499,7 @@ static const u8 md1_ap_support[64] = {
 	[9]  = 2, /* MISC_INFO_SBP_ID */
 	[10] = 2, /* MISC_INFO_CCCI */
 	[11] = 1, /* MISC_INFO_CLIB_TIME */
-	[12] = 1, /* MISC_INFO_C2K */
+	[12] = 1, /* MISC_INFO_C2K: MD3 is not booted */
 	[13] = 3, /* MD_IMAGE_START_MEMORY: OPTIONAL_SUPPORT */
 	[14] = 1, /* CCISM_SHARE_MEMORY */
 	[15] = 1, /* CCB_SHARE_MEMORY */
@@ -501,24 +511,38 @@ static const u8 md1_ap_support[64] = {
 	[21] = 1, /* MISC_INFO_CUSTOMER_VAL */
 };
 
-static void md1_send_runtime_data(const u8 *md_features)
+/* The modem enables sequence checking (feature 10 = SEQ_CHECK) and verifies
+ * every AP->MD packet: seq_num must advance per channel and assert_bit marks
+ * the single-task boot phase. */
+static u32 md1_chword(struct md1_cldma *c, unsigned int ch)
+{
+	u16 seq = c->seq_out[ch & 63]++;
+
+	return (ch & 0xffffu) | ((u32)(seq & 0x7fffu) << 16) | 0x80000000u;
+}
+
+/* The stock ccci_mdinit sends this struct (through the monitor ioctl)
+ * before the modem boots: it tells the modem where the runtime blob in
+ * shared memory lives. */
+static void md1_send_runtime_query(struct md1_cldma *c)
 {
 	struct md1_ccci_header *h;
 	struct md1_ap_query *q;
 	struct sk_buff *skb;
-	u8 *rt = NULL;
-	void *smem = NULL;
 	size_t len = sizeof(*h) + sizeof(*q);
-	int i;
+	u32 chw;
 
-	skb = alloc_skb(len, GFP_KERNEL);
+	skb = alloc_skb(len, GFP_ATOMIC);
 	if (!skb)
 		return;
 	h = skb_put(skb, sizeof(*h));
 	memset(h, 0, sizeof(*h));
 	h->data[0] = 0;
 	h->data[1] = len;
-	h->channel = 1; /* CCCI_CONTROL_TX */
+	chw = md1_chword(c, 1); /* CCCI_CONTROL_TX */
+	h->channel = chw & 0xffff;
+	h->seq_num = (chw >> 16) & 0x7fff;
+	h->assert_bit = 1;
 	h->reserved = 0x5555ffff; /* MD_INIT_CHK_ID */
 
 	q = skb_put(skb, sizeof(*q));
@@ -526,7 +550,6 @@ static void md1_send_runtime_data(const u8 *md_features)
 	q->head_pattern = 0x43434349; /* AP_FEATURE_QUERY_PATTERN */
 	q->tail_pattern = 0x43434349;
 	q->share_memory_support = 1;
-	/* Real shared memory that LK reserved and mapped for MD1. */
 	q->ap_runtime_data_addr = MD1_SMEM_MD_VIEW + MD1_SMEM_RT_OFFSET;
 	q->ap_runtime_data_size = MD1_SMEM_RT_AP_SIZE;
 	q->md_runtime_data_addr = MD1_SMEM_MD_VIEW + MD1_SMEM_RT_OFFSET +
@@ -535,10 +558,17 @@ static void md1_send_runtime_data(const u8 *md_features)
 	q->set_md_mpu_start_addr = MD1_SMEM_MD_VIEW;
 	q->set_md_mpu_total_size = MD1_SMEM_SIZE;
 
-	if (!md_features) {
-		md1_cldma_send_skb(0, skb, HZ);
+	md1_cldma_send_skb(0, skb, 0);
+}
+
+static void md1_send_runtime_data(struct md1_cldma *c, const u8 *md_features)
+{
+	u8 *rt = NULL;
+	void *smem = NULL;
+	int i;
+
+	if (!md_features)
 		return;
-	}
 
 	smem = memremap(MD1_SMEM_BASE, MD1_SMEM_SIZE, MEMREMAP_WC);
 	if (smem) {
@@ -549,6 +579,9 @@ static void md1_send_runtime_data(const u8 *md_features)
 			MD1_SMEM_BASE);
 	}
 
+	/* Byte-for-byte layout of the stock runtime blob (verified through
+	 * the CCCI AAT interface on the reference device).  The modem reads
+	 * this region directly; there is no reply packet to MD_INIT. */
 	for (i = 0; i < 64; i++) {
 		u8 md_mask = md_features[i] & 0xf;
 		u8 md_ver = md_features[i] >> 4;
@@ -568,15 +601,10 @@ static void md1_send_runtime_data(const u8 *md_features)
 		}
 		f.support_info.support_mask = resp;
 
-		/* Stock append_runtime_feature() emits the 8-byte header for
-		 * every feature, supported or not; only the payload is omitted
-		 * when data_len is zero.  Skipping entries would shift every
-		 * following feature and the modem fails to parse the blob.
-		 * The packet itself keeps feature_set zeroed, as stock does. */
 		if (resp == 2) {
 			switch (i) {
 			case 0: /* BOOT_INFO */
-				f.data_len = 16; /* ccci_runtime_boot_info */
+				f.data_len = 16;
 				data[0] = 0; /* CCCI_CONTROL_RX */
 				data[1] = 0; /* NORMAL_BOOT_ID */
 				break;
@@ -584,24 +612,24 @@ static void md1_send_runtime_data(const u8 *md_features)
 			case 4: /* MD1MD3_SHARE_MEMORY */
 			case 13: /* MD_IMAGE_START_MEMORY */
 			{
-				struct md1_runtime_shm *s = (void *)data;
+				struct md1_runtime_shm *sh = (void *)data;
 
-				f.data_len = sizeof(*s);
+				f.data_len = sizeof(*sh);
 				if (i == 1) {
-					s->addr = MD1_SMEM_MD_VIEW + MD1_SMEM_EXC_OFFSET;
-					s->size = MD1_SMEM_EXC_SIZE;
-				} else if (i == 13) {
-					s->addr = MD1_MD_IMAGE_BASE;
-					s->size = MD1_MD_IMAGE_SIZE;
+					sh->addr = MD1_SMEM_MD_VIEW +
+						   MD1_SMEM_EXC_OFFSET;
+					sh->size = MD1_SMEM_EXC_SIZE;
+				} else if (i == 4) {
+					/* MD3 is not booted by this driver yet */
+					sh->addr = 0;
+					sh->size = 0;
 				} else {
-					/* no MD3 / md1-md3 region on this device */
-					s->addr = 0;
-					s->size = 0;
+					sh->addr = MD1_MD_IMAGE_BASE;
+					sh->size = MD1_MD_IMAGE_PAYLOAD;
 				}
 				break;
 			}
 			case 5: /* HIF_DMA_REMAP */
-			case 6: /* RTC_32K_LESS */
 			case 8: /* GPS_COCLOCK */
 				f.data_len = 16;
 				break;
@@ -609,17 +637,32 @@ static void md1_send_runtime_data(const u8 *md_features)
 				f.data_len = 16;
 				get_random_bytes(&data[0], 4);
 				break;
-			case 9: /* SBP_ID */
+			case 9: /* SBP_ID: sbp_code, wm_id */
 				f.data_len = 16;
+				data[1] = 0;
 				break;
 			case 10: /* CCCI: SEQ_CHECK | POLL_MD */
 				f.data_len = 16;
 				data[0] = 0x3;
 				break;
+			case 11: /* CLIB_TIME (seconds, tz) */
+			{
+				struct timespec64 ts;
+
+				ktime_get_real_ts64(&ts);
+				f.data_len = 16;
+				data[0] = (u32)ts.tv_sec;
+				data[1] = (u32)(ts.tv_sec >> 32);
+				break;
+			}
+			case 12: /* C2K: C2K + SRLTE */
+				f.data_len = 16;
+				data[0] = 0x5;
+				break;
 			case 19: /* EE_AFTER_EPOF */
 				f.data_len = 16;
 				break;
-			case 20: /* CCMNI_MTU = NET_RX_BUF - sizeof(ccci_header) */
+			case 20: /* CCMNI_MTU */
 				f.data_len = 4;
 				data[0] = 3584 - 16;
 				break;
@@ -639,16 +682,47 @@ static void md1_send_runtime_data(const u8 *md_features)
 		}
 	}
 
-	pr_info("md1_cldma: sending runtime data v2 (%zu bytes)\n", len);
-	if (smem)
+	if (smem) {
+		pr_info("md1_cldma: runtime data written at 0x%x\n",
+			MD1_SMEM_BASE + MD1_SMEM_RT_OFFSET);
 		memunmap(smem);
-	md1_cldma_send_skb(0, skb, HZ);
+	}
+	md1_send_runtime_query(c);
 }
 
 #define CCCI_CH_UART2_RX	10
 #define CCCI_CH_FS_RX		14
 #define CCCI_CH_RPC_RX		32
 #define CCCI_CH_RPC_TX		33
+/* AP CCIF0 (see the stock mdcldma DT node): AP->MD data goes through
+ * CLDMA, but the modem must be poked through CCIF after every queued
+ * packet, exactly like md_cd_ccif_send(md, AP_MD_PEER_WAKEUP). */
+#define APCCIF_CON	0x00
+#define APCCIF_BUSY	0x04
+#define APCCIF_TCHNUM	0x0c
+#define APCCIF_RCHNUM	0x10
+#define APCCIF_ACK	0x14
+#define AP_MD_PEER_WAKEUP 5
+
+static void md1_ccif_init(struct md1_cldma *c)
+{
+	void __iomem *ap = c->win[W_AP_CCIF];
+
+	writel(0x1, ap + APCCIF_CON);	/* arbitration */
+	writel(0xffff, ap + APCCIF_ACK);
+}
+
+static void md1_ccif_wakeup(struct md1_cldma *c)
+{
+	void __iomem *ap = c->win[W_AP_CCIF];
+	u32 busy = readl(ap + APCCIF_BUSY);
+
+	if (busy & (1u << AP_MD_PEER_WAKEUP))
+		return;
+	writel(1u << AP_MD_PEER_WAKEUP, ap + APCCIF_BUSY);
+	writel(AP_MD_PEER_WAKEUP, ap + APCCIF_TCHNUM);
+}
+
 #define CCCI_CH_FS_TX		15
 #define RPC_API_RESP_ID		0xFFFF0000u
 #define FS_API_RESP_ID		0xFFFF0000u
@@ -660,6 +734,9 @@ static void md1_send_runtime_data(const u8 *md_features)
 #define FS_CCCI_OP_CLOSEALL	0x1006
 #define FS_CCCI_OP_GETFILESIZE	0x1009
 #define FS_CCCI_OP_GETATTRIBUTES	0x1010
+#define FS_CCCI_OP_CREATEDIR	0x1007
+#define FS_CCCI_OP_WRITE		0x1004
+#define FS_CCCI_OP_CMPT_READ	0x1022
 #define FS_CCCI_OP_FINDFIRST	0x1012
 #define FS_CCCI_OP_FINDNEXT	0x1013
 #define FS_CCCI_OP_FINDCLOSE	0x1014
@@ -690,7 +767,7 @@ static void md1_fs_send(struct md1_cldma *c, struct sk_buff *skb, u32 op_id,
 	size_t len = 20 + 4;
 	struct sk_buff *out;
 	u8 *o;
-	int i;
+	int i, ret;
 
 	for (i = 0; i < npacks; i++)
 		len += 4 + ((lens[i] + 3) & ~3u);
@@ -703,8 +780,7 @@ static void md1_fs_send(struct md1_cldma *c, struct sk_buff *skb, u32 op_id,
 
 	*(u32 *)(o + 0) = 0;
 	*(u32 *)(o + 4) = len;
-	memcpy(&chword, skb->data + 8, 4);
-	chword = (chword & ~0xFFFFu) | CCCI_CH_FS_TX;
+	chword = md1_chword(c, CCCI_CH_FS_TX);
 	*(u32 *)(o + 8) = chword;
 	memcpy(o + 12, skb->data + 12, 4);	/* reqBuf */
 	*(u32 *)(o + 16) = op_id | FS_API_RESP_ID;
@@ -720,8 +796,12 @@ static void md1_fs_send(struct md1_cldma *c, struct sk_buff *skb, u32 op_id,
 	}
 
 	md1_dump_tx("fs", o, len);
-	/* experiment: FS replies on queue 0 instead of 1 */
-	md1_cldma_send_skb(MD1_FS_TX_QUEUE, out, HZ);
+	/* Called from the RX workqueue: never block on TX completion here,
+	 * tx_work runs on the same workqueue and would deadlock. */
+	ret = md1_cldma_send_skb(MD1_FS_TX_QUEUE, out, 0);
+	if (ret)
+		pr_err("md1_cldma: fs reply op=0x%x q%d not sent: %d\n",
+		       op_id, MD1_FS_TX_QUEUE, ret);
 }
 
 struct md1_disk_info {
@@ -743,6 +823,19 @@ struct md1_disk_info {
 	u32 file_chains;
 	u32 free_chains;
 	u32 largest_free_chain;
+} __packed;
+
+struct md1_cmpt_read {
+	u32 op;
+	u32 ret0;
+	u32 ret1;
+	u32 openflag;
+	u32 filesize;
+	u32 offset;
+	u32 from;
+	u32 ptr;
+	u32 length;
+	u32 bytesread;
 } __packed;
 
 #define MD1_FS_ROOT		"/root/md1-fs"
@@ -768,17 +861,40 @@ static int md1_fs_mkpath(const u8 *p, u32 len, char *out, size_t outlen)
 	}
 	raw[n] = 0;
 
-	if (strncmp(raw, "Z:", 2))
-		return -EINVAL;
-	q = raw + 2;
-	while (*q == '\\' || *q == '/')
-		q++;
+	{
+		static const struct {
+			char letter;
+			const char *base;
+		} drives[] = {
+			{ 'Z', MD1_FS_ROOT },
+			{ 'X', MD1_FS_ROOT "-x" },
+			{ 'Y', MD1_FS_ROOT "-y" },
+			{ 'V', MD1_FS_ROOT "-v" },
+			{ 'U', MD1_FS_ROOT "-u" },
+			{ 'T', MD1_FS_ROOT "-t" },
+			{ 'S', MD1_FS_ROOT "-s" },
+			{ 'W', MD1_FS_ROOT "-w" },
+		};
+		const char *base = NULL;
+		unsigned int d;
 
-	snprintf(out, outlen, MD1_FS_ROOT "/%s", q);
-	for (q = out; *q; q++)
-		if (*q == '\\')
-			*q = '/';
-	return 0;
+		for (d = 0; d < ARRAY_SIZE(drives); d++) {
+			if (raw[0] == drives[d].letter) {
+				base = drives[d].base;
+				break;
+			}
+		}
+		if (!base || raw[1] != ':')
+			return -EINVAL;
+		q = raw + 2;
+		while (*q == '\\' || *q == '/')
+			q++;
+		snprintf(out, outlen, "%s/%s", base, q);
+		for (q = out; *q; q++)
+			if (*q == '\\')
+				*q = '/';
+		return 0;
+	}
 }
 
 struct md1_fs_param {
@@ -955,8 +1071,8 @@ static void md1_find_reply(struct md1_cldma *c, struct sk_buff *skb, u32 op,
 			   int idx, const char *base, u32 maxlen, u32 retval)
 {
 	struct md1_dosdir d;
-	const void *pk[3];
-	u32 lens[3];
+	const void *pk[4];
+	u32 lens[4];
 	u8 *u16;
 	u32 i, ret = retval;
 	size_t nl = strlen(md1_find.names[idx]);
@@ -1027,16 +1143,14 @@ static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
 
 	switch (op) {
 	case FS_CCCI_OP_GETDISKINFO:
-		/* stock always reports failure here but returns the struct */
+		/* Byte-identical to the stock answer: success plus an almost
+		 * empty DiskInfo (only geometry and cluster counts). */
 		memset(&di, 0, sizeof(di));
-		strscpy(di.label, "Z:", sizeof(di.label));
-		di.drive_letter = 'Z';
-		di.fat_type = 2;
 		di.bytes_per_sector = 512;
 		di.sectors_per_cluster = 8;
-		di.total_clusters = 0x20000;
-		di.free_clusters = 0x10000;
-		v0 = (u32)-1;
+		di.total_clusters = 7036;
+		di.free_clusters = 512;
+		v0 = 0;
 		pk[0] = &v0;
 		lens[0] = 4;
 		pk[1] = &di;
@@ -1066,7 +1180,7 @@ static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
 				break;
 			}
 			mode = file_inode(f)->i_mode;
-			/* stock returns the attribute mask as the result */
+			/* stock returns the attribute mask as the only pack */
 			v0 = S_ISDIR(mode) ? FS_ATTR_DIR : FS_ATTR_ARCHIVE;
 			fput(f);
 			break;
@@ -1201,6 +1315,42 @@ static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
 		break;
 	}
 
+	case FS_CCCI_OP_WRITE: {
+		struct file *f;
+		u32 nbytes;
+		ssize_t n;
+
+		if (num < 3 || par[0].len < 4 || par[2].len < 4) {
+			v0 = (u32)-10;
+			break;
+		}
+		memcpy(&h, par[0].p, 4);
+		memcpy(&nbytes, par[2].p, 4);
+		if (nbytes > par[1].len)
+			nbytes = par[1].len;
+		f = md1_fs_get(h);
+		if (!f) {
+			v0 = (u32)-10;
+			break;
+		}
+		mutex_lock(&md1_fs_lock);
+		n = kernel_write(f, par[1].p, nbytes, &f->f_pos);
+		mutex_unlock(&md1_fs_lock);
+		if (n < 0) {
+			v0 = (u32)n;
+			v1 = 0;
+		} else {
+			v0 = 0;
+			v1 = n;
+		}
+		pk[0] = &v0;
+		lens[0] = 4;
+		pk[1] = &v1;
+		lens[1] = 4;
+		md1_fs_send(c, skb, op, 2, pk, lens);
+		goto out;
+	}
+
 	case FS_CCCI_OP_CLOSE: {
 		struct file *f = NULL;
 
@@ -1296,6 +1446,109 @@ static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
 		v0 = 0;
 		break;
 
+	case FS_CCCI_OP_CREATEDIR: {
+		struct file *f;
+
+		if (num < 1 || md1_fs_mkpath(par[0].p, par[0].len, path,
+					    sizeof(path))) {
+			v0 = (u32)-19;
+			break;
+		}
+		f = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
+		if (!IS_ERR(f)) {
+			fput(f);
+			v0 = 0;	/* already there (drive roots pre-created) */
+		} else {
+			v0 = (u32)PTR_ERR(f);
+		}
+		break;
+	}
+
+	case FS_CCCI_OP_CMPT_READ: {
+		struct md1_cmpt_read cr;
+		struct file *f;
+		loff_t pos;
+		u8 *buf = NULL;
+		ssize_t got = 0;
+		u32 ops = 0;
+		int oflags = O_RDONLY;
+		u32 ret0, ret1 = 0, fsize = 0, bread = 0;
+		u32 pk0[2];
+
+		if (num < 2 || par[1].len < sizeof(cr) ||
+		    md1_fs_mkpath(par[0].p, par[0].len, path,
+				  sizeof(path))) {
+			ret0 = 0;
+			ret1 = (u32)-19;
+			goto cmpt_reply;
+		}
+		memcpy(&cr, par[1].p, sizeof(cr));
+
+		if (cr.openflag & 0x10000)
+			oflags = O_RDWR | O_CREAT;
+		if (cr.openflag & 0x20000)
+			oflags = O_RDWR | O_CREAT | O_TRUNC;
+
+		f = filp_open(path, oflags, 0660);
+		if (IS_ERR(f)) {
+			ret0 = 0;
+			ret1 = (u32)PTR_ERR(f);
+			goto cmpt_reply;
+		}
+		ops |= 0x1; /* OPEN */
+
+		fsize = i_size_read(file_inode(f));
+		ops |= 0x2; /* GETFILESIZE */
+
+		if (cr.from == 2)
+			pos = fsize + cr.offset;
+		else
+			pos = cr.offset;
+		ops |= 0x4; /* SEEK */
+
+		if ((cr.op & 0x8) && cr.length) {
+			u32 want = cr.length;
+
+			if (want > 1800)
+				want = 1800;
+			buf = kmalloc(want, GFP_ATOMIC);
+			if (buf) {
+				got = kernel_read(f, buf, want, &pos);
+				if (got < 0) {
+					ret0 = ops;
+					ret1 = (u32)got;
+					got = 0;
+					fput(f);
+					goto cmpt_reply;
+				}
+				bread = got;
+			}
+			ops |= 0x8; /* READ */
+		}
+
+		fput(f);
+		ops |= 0x10; /* CLOSE */
+		ret0 = ops;
+		pr_info("md1_cldma: cmpt %s op=%x off=%u from=%u len=%u fs=%u br=%zd\n",
+			path, cr.op, cr.offset, cr.from, cr.length, fsize, got);
+		/* fallthrough to reply */
+
+cmpt_reply:
+		pk0[0] = ret0;
+		pk0[1] = ret1;
+		pk[0] = pk0;
+		lens[0] = 8;
+		pk[1] = &fsize;
+		lens[1] = 4;
+		pk[2] = &bread;
+		lens[2] = 4;
+		pk[3] = buf;
+		lens[3] = (buf && got > 0) ? got : 0;
+		md1_fs_send(c, skb, op, 4, pk, lens);
+		kfree(buf);
+		goto out;
+	}
+
 	case FS_CCCI_OP_CLOSEALL:
 		mutex_lock(&md1_fs_lock);
 		for (i = 0; i < MD1_FS_MAX_FILES; i++) {
@@ -1342,6 +1595,8 @@ static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
 	u8 *o;
 
 	if (skb->len < 24) {
+		pr_info("md1_cldma: rpc short pkt len=%u ch=%u\n", skb->len,
+			h->channel);
 		dev_kfree_skb(skb);
 		return;
 	}
@@ -1376,8 +1631,7 @@ static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
 	*(u32 *)(o + 4) = len;
 	/* Stock reuses the request buffer, so seq_num/assert_bit survive and
 	 * only the channel is replaced. */
-	memcpy(&chword, skb->data + 8, 4);
-	chword = (chword & ~0xFFFFu) | CCCI_CH_RPC_TX;
+	chword = md1_chword(c, CCCI_CH_RPC_TX);
 	*(u32 *)(o + 8) = chword;
 	*(u32 *)(o + 12) = h->reserved;
 	*(u32 *)(o + 16) = op_id | RPC_API_RESP_ID;
@@ -1390,7 +1644,12 @@ static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
 	pr_info("md1_cldma: rpc op=0x%x type=%u val=0x%x\n", op_id, type, val);
 	md1_dump_tx("rpc", o, len);
 	dev_kfree_skb(skb);
-	md1_cldma_send_skb(1, out, HZ);
+	{
+		int ret = md1_cldma_send_skb(1, out, 0);
+
+		if (ret)
+			pr_err("md1_cldma: rpc reply not sent: %d\n", ret);
+	}
 }
 
 static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
@@ -1399,6 +1658,7 @@ static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
 	struct md1_ccci_header *h = (void *)skb->data;
 
 	if (skb->len < sizeof(*h)) {
+		pr_info("md1_cldma: q1 short pkt len=%u\n", skb->len);
 		dev_kfree_skb(skb);
 		return;
 	}
@@ -1419,7 +1679,8 @@ static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
 		int n = min_t(int, skb->len, 64) / 4;
 		int i;
 
-		pr_info("md1_cldma: q1 ch=%u len=%u:", h->channel, skb->len);
+		pr_info("md1_cldma: q1 unhandled ch=%u len=%u:", h->channel,
+			skb->len);
 		for (i = 0; i < n; i++)
 			pr_cont(" %08x", w[i]);
 		pr_cont("\n");
@@ -1438,6 +1699,28 @@ static void md1_rx_log_cb(struct sk_buff *skb, void *priv){
 	dev_kfree_skb(skb);
 }
 
+static void md1_md_ex_request(struct md1_cldma *c)
+{
+	struct md1_ccci_header *h;
+	struct sk_buff *skb;
+	u32 chw;
+
+	skb = alloc_skb(sizeof(*h), GFP_ATOMIC);
+	if (!skb)
+		return;
+	h = skb_put(skb, sizeof(*h));
+	memset(h, 0, sizeof(*h));
+	h->data[0] = 0xffffffff; /* CCCI_MAGIC_NUM */
+	h->data[1] = 0x4;	 /* MD_EX */
+	chw = md1_chword(c, 1);	 /* CCCI_CONTROL_TX */
+	h->channel = chw & 0xffff;
+	h->seq_num = (chw >> 16) & 0x7fff;
+	h->assert_bit = 1;
+	h->reserved = 0x45584350; /* MD_EX_CHK_ID */
+	pr_info("md1_cldma: request MD exception record\n");
+	md1_cldma_send_skb(0, skb, 0);
+}
+
 static void md1_ctrl_debug_cb(struct sk_buff *skb, void *priv)
 {
 	struct md1_cldma *c = priv;
@@ -1453,6 +1736,21 @@ static void md1_ctrl_debug_cb(struct sk_buff *skb, void *priv)
 	}
 	pr_cont("\n");
 
+	if (skb->len >= 16 && w[1] == 0x4 && w[3] == 0x45584350)
+		md1_md_ex_request(c);
+	if (skb->len >= 16 && w[1] == 0x6 && w[3] == 0x45524543) {
+		int n = min_t(int, skb->len, 512);
+		int i;
+
+		pr_info("md1_cldma: MD exception record (%d bytes):\n", skb->len);
+		for (i = 0; i < n; i += 4) {
+			if (!(i % 32))
+				pr_cont("\n md1_cldma:  %04x:", i);
+			pr_cont(" %08x", w[i / 4]);
+		}
+		pr_cont("\n");
+	}
+
 	if (skb->len >= 88 && w[0] == 0xffffffff && w[1] == 0 &&
 	    w[3] == 0x5555ffff) {
 		c->q_len = min_t(int, skb->len, (int)sizeof(c->q_raw));
@@ -1460,7 +1758,7 @@ static void md1_ctrl_debug_cb(struct sk_buff *skb, void *priv)
 		memcpy(c->q_features, (u8 *)skb->data + 20,
 		       sizeof(c->q_features));
 		c->have_query = true;
-		md1_send_runtime_data(c->q_features);
+		md1_send_runtime_data(c, c->q_features);
 	}
 
 	dev_kfree_skb(skb);
@@ -1482,6 +1780,49 @@ static void md1_rx_work(struct work_struct *work)
 
 	for (i = 0; i < CLDMA_QUEUE_NUM; i++)
 		md1_rx_refill(c, &c->rx[i], i);
+}
+
+/* The CCIF IRQ is level-low: acking RCHNUM is mandatory, otherwise the
+ * line stays asserted and the CPU lives in an interrupt storm (this is
+ * what likely wedged the device during the last MD_EX). */
+static void md1_ccif_send(struct md1_cldma *c, unsigned int ch)
+{
+	void __iomem *ap = c->win[W_AP_CCIF];
+
+	writel(1u << (ch & 0x1f), ap + APCCIF_BUSY);
+	writel(ch & 0x1f, ap + APCCIF_TCHNUM);
+}
+
+static irqreturn_t md1_ccif_isr(int irq, void *data)
+{
+	struct md1_cldma *c = data;
+	u32 ch = readl(c->win[W_AP_CCIF] + APCCIF_RCHNUM);
+
+	writel(ch, c->win[W_AP_CCIF] + APCCIF_ACK);
+	pr_info_ratelimited("md1_cldma: ccif irq ch=0x%x acked\n", ch);
+
+	/* MD exception flow: the modem waits for these handshake acks,
+	 * otherwise it keeps re-raising the level IRQ. */
+	if (ch & (1 << 1))	/* D2H_EXCEPTION_INIT */
+		md1_ccif_send(c, 1);	/* H2D_EXCEPTION_ACK */
+	if (ch & (1 << 3))	/* D2H_EXCEPTION_CLEARQ_DONE */
+		md1_ccif_send(c, 2);	/* H2D_EXCEPTION_CLEARQ_ACK */
+	if (ch & (1 << 6)) {	/* AP_MD_SEQ_ERROR */
+		void *sm = memremap(MD1_SMEM_BASE, 0x1000, MEMREMAP_WB);
+
+		if (sm) {
+			pr_err("md1_cldma: MD seq error, smem[0x34]=0x%x\n",
+			       *(u32 *)((u8 *)sm + 0x34));
+			memunmap(sm);
+		}
+	}
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t md1_md_wdt_isr(int irq, void *data)
+{
+	pr_err("md1_cldma: MD WDT IRQ\n");
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t md1_cldma_isr(int irq, void *data)
@@ -1517,11 +1858,16 @@ static irqreturn_t md1_cldma_isr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* Subset of stock md1_pll_on(): enable MDPLL1 from the APMIXED side. */
+/* Subset of stock md1_pll_on(): enable MDPLL1 from the APMIXED side.
+ * APMIXED is at 0x1000c000; 0x10209000 is the AP CCIF and must not be
+ * touched here. */
 static void md1_pll_on(struct md1_cldma *c)
 {
-	void __iomem *ap = c->win[W_AP_CCIF]; /* APMIXED at 0x10209000 */
+	void __iomem *ap = ioremap(0x1000c000, 0x1000);
 	u32 v;
+
+	if (!ap)
+		return;
 
 	writel(0x2e8, ap + 0x2c8);
 	v = readl(ap + 0x2c8);
@@ -1534,6 +1880,7 @@ static void md1_pll_on(struct md1_cldma *c)
 	v &= ~0x80;
 	v &= ~(1 << 9);
 	writel(v, ap + 0x2c8);
+	iounmap(ap);
 }
 
 static int md1_cldma_start_locked(struct md1_cldma *c)
@@ -1563,10 +1910,15 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 	}
 
 	md1_hw_reset(c);
+	md1_ccif_init(c);
 	mask = (1u << CLDMA_QUEUE_NUM) - 1;
 
 	for (i = 0; i < CLDMA_QUEUE_NUM; i++) {
 		writel(c->tx[i].req[0].gpd_addr, pdn + TQSAR(i));
+		/* MT6755 keeps the CLDMA AP side clock always on
+		 * (ENABLE_CLDMA_AP_SIDE): the backup address register must
+		 * point at the same TGPD or the modem never sees the ring. */
+		writel(c->tx[i].req[0].gpd_addr, ao + TQSABAK(i));
 		writel(c->rx[i].req[0].gpd_addr, ao + RQSAR(i));
 	}
 	wmb();
@@ -1581,6 +1933,9 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 	writel(mask | (mask << 16), ao + CLDMA_AP_L2RIMCR0);
 
 	c->started = true;
+	/* The runtime query is sent once, when the modem asks for it:
+	 * sending it earlier makes the AP sequence counter advance on a
+	 * packet the modem never receives (=> AP_MD_SEQ_ERROR at HS2). */
 	return 0;
 }
 
@@ -1651,6 +2006,7 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 	unsigned long flags;
 	unsigned int i;
 	int ret;
+	bool collected = false;
 
 	if (queue >= CLDMA_QUEUE_NUM || !skb)
 		return -EINVAL;
@@ -1663,6 +2019,7 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 	}
 	ring = &c->tx[queue];
 
+retry:
 	spin_lock_irqsave(&ring->lock, flags);
 	for (i = 0; i < ring->nr; i++) {
 		struct md1_request *r = &ring->req[(ring->next_idx + i) % ring->nr];
@@ -1676,6 +2033,13 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 	}
 	if (!req) {
 		spin_unlock_irqrestore(&ring->lock, flags);
+		if (!collected) {
+			/* The TX done work may be starved by a fast RX burst:
+			 * reclaim completed descriptors synchronously. */
+			collected = true;
+			md1_tx_collect(c, ring, queue);
+			goto retry;
+		}
 		mutex_unlock(&md1_cldma_api_lock);
 		dev_kfree_skb(skb);
 		return -EBUSY;
@@ -1701,6 +2065,11 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 
 	writel(1 << queue, c->win[W_PDN_AP] + CLDMA_AP_UL_RESUME_CMD);
 	readl(c->win[W_PDN_AP] + CLDMA_AP_UL_RESUME_CMD); /* dummy read */
+	if (!timeout) {
+		/* Fire-and-forget: the packet is queued, tx_work frees it. */
+		mutex_unlock(&md1_cldma_api_lock);
+		return 0;
+	}
 	ret = wait_for_completion_timeout(&ring->tx_done, timeout) ? 0 : -ETIMEDOUT;
 	mutex_unlock(&md1_cldma_api_lock);
 	return ret;
@@ -2033,9 +2402,36 @@ static ssize_t resend_store(struct device *dev, struct device_attribute *attr,
 
 	if (!c->have_query)
 		return -ENODATA;
-	md1_send_runtime_data(c->q_features);
+	md1_send_runtime_data(c, c->q_features);
 	return count;
 }
+
+static ssize_t poll_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct md1_cldma *c = dev_get_drvdata(dev);
+	struct md1_ccci_header *h;
+	struct sk_buff *skb;
+	u32 chw;
+
+	skb = alloc_skb(sizeof(*h), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	h = skb_put(skb, sizeof(*h));
+	memset(h, 0, sizeof(*h));
+	h->data[0] = 0xffffffff; /* CCCI_MAGIC_NUM */
+	h->data[1] = 0;		 /* MD status poll */
+	chw = md1_chword(c, 68); /* CCCI_STATUS_TX */
+	h->channel = chw & 0xffff;
+	h->seq_num = (chw >> 16) & 0x7fff;
+	h->assert_bit = 1;
+	h->reserved = 0;
+	pr_info("md1_cldma: status poll -> q0\n");
+	md1_cldma_send_skb(0, skb, HZ);
+	return count;
+}
+
+static struct device_attribute poll_attr = __ATTR_WO(poll);
 
 static struct device_attribute query_attr = __ATTR_RO(query);
 static struct device_attribute resend_attr = __ATTR_WO(resend);
@@ -2053,6 +2449,7 @@ static struct attribute *md1_cldma_attrs[] = {
 	&boot_attr.attr,
 	&query_attr.attr,
 	&resend_attr.attr,
+	&poll_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(md1_cldma);
@@ -2121,7 +2518,7 @@ static int md1_cldma_probe(struct platform_device *pdev)
 			goto err_rings;
 	}
 
-	c->wq = alloc_workqueue("md1_cldma", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+	c->wq = alloc_workqueue("md1_cldma", WQ_UNBOUND | WQ_MEM_RECLAIM, 2);
 	if (!c->wq) {
 		ret = -ENOMEM;
 		goto err_rings;
@@ -2133,6 +2530,19 @@ static int md1_cldma_probe(struct platform_device *pdev)
 	 * no of_node, so the trigger must be supplied here explicitly. */
 	ret = devm_request_irq(&pdev->dev, c->irq[0], md1_cldma_isr,
 			       IRQF_TRIGGER_HIGH, "md1-cldma", c);
+
+	if (pdev->dev.of_node) {
+		ret = devm_request_irq(&pdev->dev, c->irq[1], md1_ccif_isr,
+				       0, "md1-ccif", c);
+		if (ret)
+			dev_warn(&pdev->dev, "CCIF irq request failed: %d\n",
+				 ret);
+		ret = devm_request_irq(&pdev->dev, c->irq[2], md1_md_wdt_isr,
+				       0, "md1-wdt", c);
+		if (ret)
+			dev_warn(&pdev->dev, "MD WDT irq request failed: %d\n",
+				 ret);
+	}
 	if (ret) {
 		dev_err(&pdev->dev, "cannot request CLDMA irq %u (%d)\n",
 			c->irq[0], ret);
