@@ -57,6 +57,12 @@
 		compatible = "mediatek,mt6755-keys";
 		reg = <0 0x10010000 0 0x1000>;
 		status = "okay";
+
+		/* Hardware long-press reset through MT6351 TOP_RST_MISC.
+		 * Same setting as the stock keypad HAL: one-key reset,
+		 * timer enabled, 5 s (vendor encoding 0=8s 1=11s 2=14s 3=5s). */
+		mediatek,long-press-reset;
+		mediatek,long-press-td = <3>;
 	};
 
 	/* Внешний К-усилитель громкоговорителя Awinic AW8738.

@@ -45,6 +45,15 @@
 #define PWRKEY_DEB_BIT		1
 #define HOMEKEY_DEB_BIT		2
 
+/* Hardware long-press reset (TOP_RST_MISC, vendor mt6351 reg 0x02B6).
+ * The stock keypad HAL programs the same bits with
+ * CONFIG_KPD_PMIC_LPRST_TD=3 (5 s) on this board. */
+#define MT6351_TOP_RST_MISC	0x02b6
+#define TOP_RST_HOMEKEY_EN	BIT(8)
+#define TOP_RST_PWRKEY_EN	BIT(9)
+#define TOP_RST_PWRRST_TMR_DIS	BIT(10)
+#define TOP_RST_PWRKEY_TD	GENMASK(13, 12)
+
 enum {
 	KEY_IDX_POWER = 0,
 	KEY_IDX_HOME,
@@ -74,6 +83,7 @@ struct mt6755_keys {
 	u16 kp_sel;
 	u16 kp_debounce;
 	u32 topstatus;
+	u16 rst_misc;
 	unsigned int poll_ms;
 };
 
@@ -87,6 +97,16 @@ MODULE_PARM_DESC(poll_ms, "polling interval in ms (default 20)");
  * set poll_power=0 so this driver only reports volume keys and does not
  * duplicate KEY_POWER events.
  */
+static bool lprst_enable;
+/* DT opt-in: mediatek,long-press-reset; mediatek,long-press-td = <3>; */
+module_param(lprst_enable, bool, 0644);
+MODULE_PARM_DESC(lprst_enable, "Enable PMIC hardware long-press reset (default on)");
+
+/* 0 -> 8 s, 1 -> 11 s, 2 -> 14 s, 3 -> 5 s (vendor encoding) */
+static unsigned int lprst_td = 3;
+module_param(lprst_td, uint, 0644);
+MODULE_PARM_DESC(lprst_td, "PMIC long-press reset time: 0=8s 1=11s 2=14s 3=5s");
+
 static bool poll_power = true;
 module_param(poll_power, bool, 0644);
 MODULE_PARM_DESC(poll_power, "Poll POWER/HOME via PMIC TOPSTATUS (default on)");
@@ -158,6 +178,11 @@ static int keys_debug_show(struct seq_file *m, void *v)
 		   k->topstatus,
 		   !(k->topstatus & BIT(PWRKEY_DEB_BIT)),
 		   !(k->topstatus & BIT(HOMEKEY_DEB_BIT)));
+	seq_printf(m, "rst_misc    = 0x%04x  (pwr_rst_en=%d td=%u tmr_dis=%d)\n",
+		   k->rst_misc,
+		   !!(k->rst_misc & TOP_RST_PWRKEY_EN),
+		   (k->rst_misc >> 12) & 0x3,
+		   !!(k->rst_misc & TOP_RST_PWRRST_TMR_DIS));
 	seq_printf(m, "kp_en       = 0x%04x\n", k->kp_en);
 	seq_printf(m, "kp_sel      = 0x%04x\n", k->kp_sel);
 	seq_printf(m, "kp_debounce = 0x%04x\n", k->kp_debounce);
@@ -228,6 +253,36 @@ static int mt6755_keys_probe(struct platform_device *pdev)
 	if (!k->regmap)
 		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
 				     "pwrap regmap not ready\n");
+
+	/* Let a 5-second PWRKEY press reset the SoC even when the kernel
+	 * itself is wedged (this is what the stock bootloader/HAL does).
+	 * The board opts in through DT; the module parameter is an escape
+	 * hatch for debugging. */
+	if (lprst_enable ||
+	    of_property_read_bool(pdev->dev.of_node,
+				  "mediatek,long-press-reset")) {
+		unsigned int td = lprst_td & 0x3;
+		u32 val = 0;
+
+		of_property_read_u32(pdev->dev.of_node,
+				     "mediatek,long-press-td", &td);
+		td &= 0x3;
+
+		regmap_update_bits(k->regmap, MT6351_TOP_RST_MISC,
+				   TOP_RST_PWRKEY_TD, td << 12);
+		regmap_update_bits(k->regmap, MT6351_TOP_RST_MISC,
+				   TOP_RST_PWRRST_TMR_DIS, 0);
+		regmap_update_bits(k->regmap, MT6351_TOP_RST_MISC,
+				   TOP_RST_HOMEKEY_EN, 0);
+		regmap_update_bits(k->regmap, MT6351_TOP_RST_MISC,
+				   TOP_RST_PWRKEY_EN, TOP_RST_PWRKEY_EN);
+		if (regmap_read(k->regmap, MT6351_TOP_RST_MISC, &val))
+			val = 0xffff;
+		k->rst_misc = val;
+		dev_info(&pdev->dev,
+			 "PMIC long-press reset: td=%u TOP_RST_MISC=0x%04x\n",
+			 td, val);
+	}
 
 	k->input = devm_input_allocate_device(&pdev->dev);
 	if (!k->input)
