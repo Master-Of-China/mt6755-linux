@@ -65,8 +65,23 @@ static const struct regulator_ops mt6351_fixed_ops = {
 	.is_enabled = regulator_is_enabled_regmap,
 };
 
+static int mt6351_enable_debug(struct regulator_dev *rdev)
+{
+	unsigned int val = 0, val2 = 0;
+	int ret = regulator_enable_regmap(rdev);
+
+	msleep(20);
+	regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
+	msleep(100);
+	regmap_read(rdev->regmap, rdev->desc->enable_reg, &val2);
+	dev_info(&rdev->dev, "%s: en 0x%x = 0x%x -> 0x%x%s\n", rdev->desc->name,
+		 rdev->desc->enable_reg, val, val2,
+		 (val2 & rdev->desc->enable_mask) ? " (on)" : " (OFF!)");
+	return ret;
+}
+
 static const struct regulator_ops mt6351_ldo_ops = {
-	.enable = regulator_enable_regmap,
+	.enable = mt6351_enable_debug,
 	.disable = regulator_disable_regmap,
 	.is_enabled = regulator_is_enabled_regmap,
 	.list_voltage = regulator_list_voltage_table,
@@ -121,6 +136,32 @@ static const struct regulator_desc mt6351_vmc_desc = {
 	.vsel_mask = GENMASK(10, 8),
 };
 
+static const struct regulator_desc mt6351_vcn18_desc = {
+	.name = "vcn18",
+	.of_match = "ldo_vcn18",
+	.ops = &mt6351_fixed_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = 1,
+	.fixed_uV = 1800000,
+	.enable_reg = 0x0a52,
+	.enable_mask = BIT(1),
+	.enable_time = 264,
+};
+
+static const struct regulator_desc mt6351_vcn28_desc = {
+	.name = "vcn28",
+	.of_match = "ldo_vcn28",
+	.ops = &mt6351_fixed_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = 1,
+	.fixed_uV = 2800000,
+	.enable_reg = 0x0a0c,
+	.enable_mask = BIT(1),
+	.enable_time = 264,
+};
+
 static const struct regulator_desc mt6351_vldo28_desc = {
 	.name = "vldo28",
 	.of_match = "ldo_vldo28",
@@ -151,6 +192,16 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 				     "failed to register vldo28\n");
+
+	rdev = devm_regulator_register(&pdev->dev, &mt6351_vcn18_desc, &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+				     "failed to register vcn18\n");
+
+	rdev = devm_regulator_register(&pdev->dev, &mt6351_vcn28_desc, &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+				     "failed to register vcn28\n");
 
 	rdev = devm_regulator_register(&pdev->dev, &mt6351_vmc_desc, &config);
 	if (IS_ERR(rdev))

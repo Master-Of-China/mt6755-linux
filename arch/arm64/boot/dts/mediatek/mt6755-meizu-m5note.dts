@@ -619,7 +619,7 @@
 		clocks = <&i2c_main_clk136>, <&i2c_dma_clk>;
 		clock-names = "main", "dma";
 		clock-div = <10>;
-		clock-frequency = <100000>;
+		clock-frequency = <400000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";
@@ -636,9 +636,8 @@
 			vcamio-supply = <&mt6351_vcamio>;
 			pwdn-gpios = <&pio 107 GPIO_ACTIVE_HIGH>;
 			af-en-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
-			mediatek,topckgen = <&topckgen>;
-			mediatek,imgsys = <&imgsys>;
-			mediatek,isp = <&isp>;
+			clocks = <&camclk 0>;
+			clock-names = "mclk";
 			mediatek,spm = <&scpsys>;
 			status = "okay";
 		};
@@ -653,9 +652,8 @@
 			vcamd-supply = <&mt6351_vgp3>;
 			vcamio-supply = <&mt6351_vcamio>;
 			pwdn-gpios = <&pio 108 GPIO_ACTIVE_HIGH>;
-			mediatek,topckgen = <&topckgen>;
-			mediatek,imgsys = <&imgsys>;
-			mediatek,isp = <&isp>;
+			clocks = <&camclk 1>;
+			clock-names = "mclk";
 			mediatek,spm = <&scpsys>;
 			status = "okay";
 		};
@@ -680,6 +678,20 @@
 			compatible = "mediatek,mt6311-regulator";
 			reg = <0x6b>;
 		};
+	};
+};
+
+/* Камера: минимальный провайдер MCLK1/MCLK2 (PLL → CAMTG → IMG → SENINF). */
+/ {
+	camclk: camclk {
+		compatible = "mediatek,mt6755-camclk";
+		mediatek,topckgen = <&topckgen>;
+		mediatek,apmixed = <&apmixed>;
+		mediatek,imgsys = <&imgsys>;
+		mediatek,isp = <&isp>;
+		#clock-cells = <1>;
+		clock-output-names = "mclk1", "mclk2";
+		status = "okay";
 	};
 };
 

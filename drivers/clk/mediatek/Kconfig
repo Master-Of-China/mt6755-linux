@@ -1035,4 +1035,16 @@ config COMMON_CLK_MT8516_AUDSYS
 	help
 	  This driver supports MediaTek MT8516 audsys clocks.
 
+
+config MT6755_CAMCLK
+	tristate "MediaTek MT6755 camera MCLK"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on COMMON_CLK
+	select REGMAP
+	help
+	  Minimal MT6755 camera MCLK provider.  It programs UNIVPLL to
+	  1248 MHz, selects the CAMTG parent, enables the IMG gate and the
+	  SENINF_TOP MCLK output, and exposes mclk1/mclk2 to the sensor
+	  drivers through the common clock framework.
+
 endmenu
