@@ -231,6 +231,15 @@ pwrap: pwrap@1000d000 {
 		mt6351_battery: battery {
 			compatible = "mediatek,mt6351-battery";
 		};
+
+		/* Keep the hardware long-press reset enabled: without these
+		 * properties mtk-pmic-keys programs LP_DISABLE (clears
+		 * PWRKEY_RST_EN/TD set by mt6755-keys).  TD=3 is 5 s. */
+		mt6351_keys: keys {
+			compatible = "mediatek,mt6351-keys";
+			mediatek,long-press-mode = <1>;
+			power-off-time-sec = <3>;
+		};
 		regulators {
 			compatible = "mediatek,mt6351-regulator";
 
