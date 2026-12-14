@@ -28,3 +28,13 @@ config MT6755_MD1_AT
 	  CONFIG_MT6755_MD1_CLDMA.
 
 	  If unsure, say N.
+
+config MT6755_MD1_CCMNI
+	tristate "MediaTek MT6755 MD1 CCMNI interfaces"
+	depends on MT6755_MD1_CLDMA
+	help
+	  Create the ccmni0/1/2 network interfaces on top of the MD1 CLDMA
+	  data queues (q3/q4/q5) and translate between the CCCI header and
+	  the Linux network stack.
+
+	  If unsure, say N.

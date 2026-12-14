@@ -421,6 +421,21 @@ int md1_image_load(void)
 }
 EXPORT_SYMBOL_GPL(md1_image_load);
 
+/* Force a reload: the modem can be power-cycled, so the same reserved
+ * memory has to be filled again from the md1rom/md1dsp/md1arm7
+ * partitions. */
+int md1_image_reload(void)
+{
+	int ret;
+
+	mutex_lock(&md1_parse_lock);
+	md1_loader.loaded = false;
+	ret = load_images();
+	mutex_unlock(&md1_parse_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(md1_image_reload);
+
 phys_addr_t md1_image_base(void)
 {
 	return md1_loader.base;

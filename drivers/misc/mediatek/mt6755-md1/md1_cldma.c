@@ -14,6 +14,7 @@
 #include <linux/dmapool.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/mfd/mt6397/core.h>
 #include <linux/syscalls.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -23,8 +24,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
+#include <linux/reboot.h>
+#include <linux/regmap.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
@@ -39,7 +43,7 @@
 #define CLDMA_AP_BUS_CFG		0x0c90
 #define CLDMA_AP_L2RIMR0		0x0c58
 #define CLDMA_AP_L2RIMCR0		0x0c60
-#define CLDMA_AP_L2RIMSR0		0x0c6c
+#define CLDMA_AP_L2RIMSR0		0x0c68	/* RIMSR1 is 0x0c6c */
 
 #define CLDMA_AP_UL_VERSION		0x0000
 #define CLDMA_AP_UL_START_ADDR_0	0x0004
@@ -61,12 +65,16 @@
 #define CLDMA_AP_L2TIMCR0		0x0420
 #define CLDMA_AP_L2TIMSR0		0x0428
 #define CLDMA_AP_L2RISAR0		0x0450
+#define CLDMA_AP_L3TISAR0		0x0430
+#define CLDMA_AP_L3TIMR0		0x0438
+#define CLDMA_AP_L3RISAR0		0x0470
+#define CLDMA_AP_L3RIMR0		0x0478
 #define CLDMA_AP_CHNL_IDLE		0x04b0
 #define CLDMA_AP_CLDMA_IP_BUSY		0x04b4
 
 #define CLDMA_QUEUE_NUM		6
 #define CLDMA_RING_SIZE		32
-#define CLDMA_PKT_SIZE		2048
+#define CLDMA_PKT_SIZE		4096
 
 #define CLDMA_GPD_FLAG_HWO	0x01
 #define CLDMA_GPD_FLAG_BDP	0x02
@@ -96,6 +104,12 @@
 #define MDL1A0_LEN		0x200
 #define PSMCU_MISC_BASE		0x20200000
 #define INFRA_AO_BASE		0x10001000
+#define INFRA_RST0_REG_AO	0x0140
+#define INFRA_RST1_REG_AO	0x0144
+#define INFRA_RST0_REG_PD	0x0150
+#define INFRA_RST1_REG_PD	0x0154
+#define CLDMA_AO_RST_MASK	BIT(6)
+#define CLDMA_PD_RST_MASK	BIT(2)
 
 #define R_CLKSEL_CTL		0x0024
 #define R_FLEXCKGEN_SEL0	0x0028
@@ -226,10 +240,23 @@ struct md1_cldma {
 	md1_cldma_rx_cb_t q1_cb;
 	void *q1_priv;
 	bool started;
+	/* Persistent view of the shared memory: the CCIF ISR must not
+	 * memremap() (vmalloc BUG_ON(in_interrupt())). */
+	void *smem;
+	bool exception;
+	/* Persistent crash log at the tail of the ccci-md1 reserved region. */
+	void __iomem *crash;
 };
 
 static void md1_tx_work(struct work_struct *work);
 static void md1_rx_work(struct work_struct *work);
+static void md1_cldma_stop_locked(struct md1_cldma *c);
+static bool restart_on_exception = true;
+module_param(restart_on_exception, bool, 0644);
+MODULE_PARM_DESC(restart_on_exception,
+		 "Restart the AP immediately on MD exception instead of risking a bus hang");
+
+static void md1_cldma_hw_stop_irq(struct md1_cldma *c);
 int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 		       unsigned long timeout);
 
@@ -242,6 +269,39 @@ static struct md1_cldma *to_cldma_from_work(struct work_struct *work, bool tx)
 	if (tx)
 		return container_of(work, struct md1_cldma, tx_work);
 	return container_of(work, struct md1_cldma, rx_work);
+}
+
+/* Stock md_cldma_hw_reset(): assert then deassert the CLDMA AO/PD resets
+ * in INFRA_AO.  A wedged queue keeps L2RISAR0 latched and ignores new
+ * START commands until this is done. */
+static void md1_cldma_hw_reset(void)
+{
+	void __iomem *infra = ioremap(INFRA_AO_BASE, 0x1000);
+	u32 v;
+
+	if (!infra) {
+		pr_warn("md1_cldma: cannot map INFRA_AO for CLDMA reset\n");
+		return;
+	}
+
+	v = readl(infra + INFRA_RST0_REG_AO);
+	v &= ~CLDMA_AO_RST_MASK;
+	v |= CLDMA_AO_RST_MASK;
+	writel(v, infra + INFRA_RST0_REG_AO);
+	v = readl(infra + INFRA_RST1_REG_AO);
+	v &= ~CLDMA_AO_RST_MASK;
+	v |= CLDMA_AO_RST_MASK;
+	writel(v, infra + INFRA_RST1_REG_AO);
+
+	v = readl(infra + INFRA_RST0_REG_PD);
+	v &= ~CLDMA_PD_RST_MASK;
+	v |= CLDMA_PD_RST_MASK;
+	writel(v, infra + INFRA_RST0_REG_PD);
+	v = readl(infra + INFRA_RST1_REG_PD);
+	v &= ~CLDMA_PD_RST_MASK;
+	v |= CLDMA_PD_RST_MASK;
+	writel(v, infra + INFRA_RST1_REG_PD);
+	iounmap(infra);
 }
 
 static void md1_hw_reset(struct md1_cldma *c)
@@ -374,6 +434,8 @@ static void md1_tx_collect(struct md1_cldma *c, struct md1_ring *ring,
 		dev_kfree_skb(skb);
 		complete(&ring->tx_done);
 	}
+	writel(1u << queue, c->win[W_PDN_AP] + CLDMA_AP_L2TIMCR0);
+	readl(c->win[W_PDN_AP] + CLDMA_AP_L2TIMCR0); /* dummy read */
 }
 
 static void md1_rx_refill(struct md1_cldma *c, struct md1_ring *ring,
@@ -449,9 +511,17 @@ static void md1_rx_refill(struct md1_cldma *c, struct md1_ring *ring,
 		gpd->flags |= CLDMA_GPD_FLAG_HWO;
 		ring->done_idx = (idx + 1) % ring->nr;
 		spin_unlock_irqrestore(&ring->lock, flags);
-
-		writel(1 << queue, c->win[W_PDN_AP] + CLDMA_AP_SO_RESUME_CMD);
 	}
+
+	/* Stock resumes the RX queue once after collecting/refilling the
+	 * whole ring, not after every descriptor.  Repeated resumes while
+	 * the queue is already active can upset CLDMA. */
+	writel(1u << queue, c->win[W_PDN_AP] + CLDMA_AP_SO_RESUME_CMD);
+	readl(c->win[W_PDN_AP] + CLDMA_AP_SO_RESUME_CMD); /* dummy read */
+	writel(readl(c->win[W_PDN_AP] + CLDMA_AP_CLDMA_IP_BUSY),
+	       c->win[W_PDN_AP] + CLDMA_AP_CLDMA_IP_BUSY);
+	writel(1u << queue, c->win[W_AO_AP] + CLDMA_AP_L2RIMCR0);
+	readl(c->win[W_AO_AP] + CLDMA_AP_L2RIMCR0); /* dummy read */
 }
 
 struct md1_feature_support {
@@ -693,6 +763,7 @@ static void md1_send_runtime_data(struct md1_cldma *c, const u8 *md_features)
 #define CCCI_CH_UART2_RX	10
 #define CCCI_CH_FS_RX		14
 #define CCCI_CH_RPC_RX		32
+#define CCCI_CH_IPC_RX		34
 #define CCCI_CH_RPC_TX		33
 /* AP CCIF0 (see the stock mdcldma DT node): AP->MD data goes through
  * CLDMA, but the modem must be poked through CCIF after every queued
@@ -712,7 +783,7 @@ static void md1_ccif_init(struct md1_cldma *c)
 	writel(0xffff, ap + APCCIF_ACK);
 }
 
-static void md1_ccif_wakeup(struct md1_cldma *c)
+static void __maybe_unused md1_ccif_wakeup(struct md1_cldma *c)
 {
 	void __iomem *ap = c->win[W_AP_CCIF];
 	u32 busy = readl(ap + APCCIF_BUSY);
@@ -737,6 +808,7 @@ static void md1_ccif_wakeup(struct md1_cldma *c)
 #define FS_CCCI_OP_CREATEDIR	0x1007
 #define FS_CCCI_OP_WRITE		0x1004
 #define FS_CCCI_OP_CMPT_READ	0x1022
+#define FS_CCCI_OP_COPY		0x100c
 #define FS_CCCI_OP_FINDFIRST	0x1012
 #define FS_CCCI_OP_FINDNEXT	0x1013
 #define FS_CCCI_OP_FINDCLOSE	0x1014
@@ -1106,6 +1178,96 @@ static void md1_find_reply(struct md1_cldma *c, struct sk_buff *skb, u32 op,
 	md1_fs_send(c, skb, op, 3, pk, lens);
 	kfree(u16);
 	(void)base;
+}
+
+static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb);
+
+/* Multi-GPD CCCI FS requests: bit31 of the CCCI header's data[0] means
+ * "send again", i.e. another GPD follows.  The first fragment carries
+ * header + op_id + the start of the FS argument buffer; continuation
+ * fragments carry header + op_id + the next raw chunk.  Reassemble them
+ * before running the normal FS dispatcher. */
+#define MD1_FS_REASM_PORTS	8
+#define MD1_FS_REASM_MAX	16384
+struct md1_fs_reasm {
+	u8 *buf;
+	u32 len;
+};
+static struct md1_fs_reasm md1_fs_reasm[MD1_FS_REASM_PORTS];
+
+static void md1_fs_rx(struct md1_cldma *c, struct sk_buff *skb)
+{
+	struct md1_ccci_header *h = (void *)skb->data;
+	struct md1_fs_reasm *r;
+	struct sk_buff *out;
+	struct md1_ccci_header *oh;
+	u32 port, plen;
+
+	if (skb->len < 20)
+		goto drop;
+	port = h->reserved;
+	if (port >= MD1_FS_REASM_PORTS)
+		goto normal;
+	r = &md1_fs_reasm[port];
+
+	if (h->data[0] & 0x80000000u) {
+		if (!r->buf) {
+			r->buf = kmalloc(MD1_FS_REASM_MAX, GFP_KERNEL);
+			if (!r->buf)
+				goto drop;
+			r->len = 0;
+		}
+		if (!r->len) {
+			if (skb->len > MD1_FS_REASM_MAX)
+				goto reset;
+			memcpy(r->buf, skb->data, skb->len);
+			r->len = skb->len;
+		} else {
+			plen = skb->len - 20;	/* skip CCCI header + op_id */
+			if (r->len + plen > MD1_FS_REASM_MAX)
+				goto reset;
+			memcpy(r->buf + r->len, skb->data + 20, plen);
+			r->len += plen;
+		}
+		dev_kfree_skb(skb);
+		return;
+
+reset:
+		kfree(r->buf);
+		r->buf = NULL;
+		r->len = 0;
+		goto drop;
+	}
+
+	if (!r->len)
+		goto normal;
+
+	/* Last fragment. */
+	plen = skb->len - 20;
+	if (r->len + plen > MD1_FS_REASM_MAX)
+		goto reset;
+	memcpy(r->buf + r->len, skb->data + 20, plen);
+	r->len += plen;
+
+	out = alloc_skb(r->len, GFP_KERNEL);
+	if (!out)
+		goto reset;
+	oh = skb_put(out, r->len);
+	memcpy(oh, r->buf, r->len);
+	oh->data[0] = 0;
+	oh->data[1] = out->len;
+	kfree(r->buf);
+	r->buf = NULL;
+	r->len = 0;
+	dev_kfree_skb(skb);
+	md1_fs_reply(c, out);
+	return;
+
+normal:
+	md1_fs_reply(c, skb);
+	return;
+drop:
+	dev_kfree_skb(skb);
 }
 
 static void md1_fs_reply(struct md1_cldma *c, struct sk_buff *skb)
@@ -1549,6 +1711,78 @@ cmpt_reply:
 		goto out;
 	}
 
+	case FS_CCCI_OP_COPY: {
+		char spath[192], dpath[192];
+		struct file *sf, *df;
+		u8 *buf;
+		loff_t spos = 0, dpos = 0;
+		ssize_t n;
+		u32 flag = 1;
+
+		if (num < 2 ||
+		    md1_fs_mkpath(par[0].p, par[0].len, spath, sizeof(spath)) ||
+		    md1_fs_mkpath(par[1].p, par[1].len, dpath, sizeof(dpath))) {
+			v0 = (u32)-19;
+			break;
+		}
+		if (num >= 3 && par[2].len >= 4)
+			memcpy(&flag, par[2].p, 4);
+
+		/* The modem has been seen to pass (backup, working) in
+		 * either order; use whichever side exists as the source. */
+		sf = filp_open(spath, O_RDONLY, 0);
+		if (IS_ERR(sf)) {
+			char t[192];
+			struct file *f2;
+
+			f2 = filp_open(dpath, O_RDONLY, 0);
+			if (IS_ERR(f2)) {
+				v0 = (u32)-9;
+				break;
+			}
+			fput(f2);
+			memcpy(t, spath, sizeof(t));
+			memcpy(spath, dpath, sizeof(spath));
+			memcpy(dpath, t, sizeof(dpath));
+			sf = filp_open(spath, O_RDONLY, 0);
+			if (IS_ERR(sf)) {
+				v0 = (u32)-9;
+				break;
+			}
+		}
+		df = filp_open(dpath,
+			       O_WRONLY | O_CREAT |
+			       (flag ? O_TRUNC : O_EXCL), 0660);
+		if (IS_ERR(df)) {
+			fput(sf);
+			v0 = (u32)-9;
+			break;
+		}
+		buf = kmalloc(4096, GFP_KERNEL);
+		if (!buf) {
+			fput(df);
+			fput(sf);
+			v0 = (u32)-12;
+			break;
+		}
+		while ((n = kernel_read(sf, buf, 4096, &spos)) > 0) {
+			ssize_t w = kernel_write(df, buf, n, &dpos);
+
+			if (w != n) {
+				v0 = (u32)-5;
+				break;
+			}
+		}
+		if (n < 0)
+			v0 = (u32)-5;
+		kfree(buf);
+		fput(df);
+		fput(sf);
+		pr_info("md1_cldma: fs copy %s -> %s ret=%d\n",
+			spath, dpath, (int)v0);
+		break;
+	}
+
 	case FS_CCCI_OP_CLOSEALL:
 		mutex_lock(&md1_fs_lock);
 		for (i = 0; i < MD1_FS_MAX_FILES; i++) {
@@ -1585,14 +1819,330 @@ static const u32 md1_eint_attr[7] = {
 	1,   /* SRCPIN */
 };
 
+/* --- RPC replies ------------------------------------------------------ */
+
+#define MD1_RPC_RESP_ID		0xFFFF0000u
+#define MD1_FS_NO_OP		(-1)
+#define MD1_FS_PARAM_ERROR	(-2)
+#define MD1_FS_FUNC_FAIL	(-5)
+
+#define MD1_RPC_REQ_GPIO_PIN	0x01
+#define MD1_RPC_REQ_GPIO_VALUE	0x02
+#define MD1_RPC_REQ_ADC_PIN	0x10
+#define MD1_RPC_REQ_ADC_VALUE	0x20
+
+/* Stock answers for the M5 Note.  The vendor DTS rf_clock_buffer node has
+ * clkbuf-config <2 0 1 1> and driving-current <2 2 2 2>; the clk-buf driver
+ * reports swctrl {1,0,1,1} while the modem is on (flight mode off). */
+#define MD1_CLKBUF_COUNT	4
+static const u8 md1_clkbuf_status[MD1_CLKBUF_COUNT] = { 2, 0, 1, 1 };
+static const u8 md1_clkbuf_swctrl[MD1_CLKBUF_COUNT] = { 1, 0, 1, 1 };
+static const u16 md1_clkbuf_driving[MD1_CLKBUF_COUNT] = { 2, 2, 2, 2 };
+
+struct md1_rpc_clkbuf_result {
+	u16 count;
+	u8 status[MD1_CLKBUF_COUNT];
+	u8 swctrl[MD1_CLKBUF_COUNT];
+	u16 driving[MD1_CLKBUF_COUNT];
+} __packed;
+
+#define MD1_GPIO_MAX		3
+#define MD1_GPIO_MAX_V2		10
+#define MD1_GPIO_NAME_LEN	34
+#define MD1_ADC_NAME_LEN	33
+
+struct md1_rpc_gpio_adc_in {
+	u8 req_mask;
+	u8 valid_mask;
+	char gpio_name[MD1_GPIO_MAX][MD1_GPIO_NAME_LEN];
+	u32 gpio_num[MD1_GPIO_MAX];
+	char adc_name[MD1_ADC_NAME_LEN];
+	u32 adc_num;
+	u32 adc_count;
+} __packed;
+
+struct md1_rpc_gpio_adc_out {
+	u32 gpio_num[MD1_GPIO_MAX];
+	u32 gpio_val[MD1_GPIO_MAX];
+	u32 adc_num;
+	u32 adc_sum;
+} __packed;
+
+struct md1_rpc_gpio_adc_in_v2 {
+	u16 req_mask;
+	u16 valid_mask;
+	char gpio_name[MD1_GPIO_MAX_V2][MD1_GPIO_NAME_LEN];
+	u32 gpio_num[MD1_GPIO_MAX_V2];
+	char adc_name[MD1_ADC_NAME_LEN];
+	u32 adc_num;
+	u32 adc_count;
+} __packed;
+
+struct md1_rpc_gpio_adc_out_v2 {
+	u32 gpio_num[MD1_GPIO_MAX_V2];
+	u32 gpio_val[MD1_GPIO_MAX_V2];
+	u32 adc_num;
+	u32 adc_sum;
+} __packed;
+
+/* SPM_BSI_EN_SR: stock clk_buf_save_afc_val() stores the modem's AFC DAC
+ * here when the clock buffers are driven by the RF (VCTCXO) domain. */
+#define MD1_SPM_BSI_EN_SR	0x10006414
+
+static void md1_rpc_save_afc(u32 afc)
+{
+	void __iomem *bsi = ioremap(MD1_SPM_BSI_EN_SR, 4);
+
+	if (!bsi)
+		return;
+	writel(afc, bsi);
+	pr_info("md1_cldma: clkbuf afc=0x%x bsi=0x%x\n", afc, readl(bsi));
+	iounmap(bsi);
+}
+
+/* SPM_MDBSI_CON: stock clk_buf_set_by_flightmode(false) programs the
+ * modem-on state {1,0,1,1} into bits 0..2 (buffers 2..4); flight mode
+ * uses {1,0,1,0}. */
+#define MD1_SPM_MDBSI_CON	0x10006404
+
+static void md1_clkbuf_set(bool modem_on)
+{
+	void __iomem *spm = ioremap(MD1_SPM_MDBSI_CON & ~0xfff, 0x1000);
+	u32 old, v;
+
+	if (!spm)
+		return;
+	old = readl(spm + (MD1_SPM_MDBSI_CON & 0xfff));
+	v = old & ~0x7u;
+	if (modem_on) {
+		v |= (u32)md1_clkbuf_swctrl[1] << 0;
+		v |= (u32)md1_clkbuf_swctrl[2] << 1;
+		v |= (u32)md1_clkbuf_swctrl[3] << 2;
+	} else {
+		/* clk_buf_swctrl: {1,0,1,0} */
+		v |= 1u << 1;
+	}
+	if (v != old)
+		writel(v, spm + (MD1_SPM_MDBSI_CON & 0xfff));
+	pr_info("md1_cldma: mdbsi_con 0x%x -> 0x%x (%s)\n", old, v,
+		modem_on ? "modem on" : "flight");
+	iounmap(spm);
+}
+
+static void md1_rpc_clkbuf_on(void)
+{
+	md1_clkbuf_set(true);
+}
+
+/* Stock gpio_usage_mapping node: 1ST_PIN=62, 2ND_PIN=61.  Those vendor
+ * numbers are what the modem expects to see in the replies. */
+static const u32 md1_band_gpio_num[2] = { 0x3e, 0x3d };
+
+static int md1_rpc_band_index(const char *name, size_t max)
+{
+	static const char * const names[2] = {
+		"GPIO_FDD_Band_Support_Detection_1",
+		"GPIO_FDD_Band_Support_Detection_2",
+	};
+	size_t len = strnlen(name, max);
+	int i;
+
+	if (!len)
+		return -1;
+	for (i = 0; i < 2; i++)
+		if (!strncmp(name, names[i], len))
+			return i;
+	return -1;
+}
+
+static int md1_rpc_num_index(u32 num)
+{
+	int i;
+
+	for (i = 0; i < 2; i++)
+		if (num == md1_band_gpio_num[i])
+			return i;
+	return -1;
+}
+
+/* Direct read of the GPIO block (0x10005000) for the band straps.  The
+ * stock __gpio_get_value() only reads the DI bit, but request() has also
+ * put the pin into GPIO mode and input direction, so do the same here. */
+#define MD1_GPIO_BASE		0x10005000
+#define MD1_GPIO_DIR(bank)	(0x000 + 0x10 * (bank))
+#define MD1_GPIO_DIN(bank)	(0x200 + 0x10 * (bank))
+#define MD1_GPIO_MODE(pin)	(0x300 + 0x10 * ((pin) / 10))
+
+static int md1_rpc_band_gpio(int idx)
+{
+	static const unsigned int pins[2] = { 62, 61 };
+	unsigned int pin, within, shift, bank, bit;
+	void __iomem *g;
+	u32 v;
+	int ret;
+
+	if (idx < 0 || idx >= 2)
+		return -1;
+	pin = pins[idx];
+	bank = pin / 32;
+	bit = pin % 32;
+	within = pin % 10;
+	shift = within < 5 ? within * 3 : 16 + (within - 5) * 3;
+
+	g = ioremap(MD1_GPIO_BASE, 0x1000);
+	if (!g)
+		return -1;
+
+	/* mode 0 = GPIO function */
+	v = readl(g + MD1_GPIO_MODE(pin));
+	v &= ~(0x7u << shift);
+	writel(v, g + MD1_GPIO_MODE(pin));
+	/* direction 0 = input */
+	writel(readl(g + MD1_GPIO_DIR(bank)) & ~BIT(bit),
+	       g + MD1_GPIO_DIR(bank));
+
+	ret = !!(readl(g + MD1_GPIO_DIN(bank)) & BIT(bit));
+	iounmap(g);
+	return ret;
+}
+
+static int md1_rpc_adc_info(const char *name, size_t max)
+{
+	size_t len = strnlen(name, max);
+	static const char want[] = "ADC_FDD_RF_PARAMS_DYNAMIC_CUSTOM_CH";
+
+	if (len && len <= strlen(want) &&
+	    !strncasecmp(name, want, len) && len == strlen(want))
+		return 12;	/* adc_fdd_rf_params_dynamic_custom_ch */
+
+	return -1;
+}
+
+static void md1_rpc_fill_band(struct md1_cldma *c, u8 req, u8 valid,
+			      const char *names, size_t stride, int max,
+			      const u32 *in_num, u32 *out_num, u32 *out_val)
+{
+	int i;
+
+	for (i = 0; i < max; i++) {
+		int idx;
+
+		if (!(valid & (1 << i)))
+			continue;
+		if (req & MD1_RPC_REQ_GPIO_PIN) {
+			idx = md1_rpc_band_index(names + (size_t)i * stride,
+						 stride);
+			if (idx < 0)
+				continue;
+			out_num[i] = md1_band_gpio_num[idx];
+		} else if (req & MD1_RPC_REQ_GPIO_VALUE) {
+			idx = md1_rpc_num_index(in_num[i]);
+			if (idx < 0)
+				continue;
+		} else {
+			continue;
+		}
+		if (req & MD1_RPC_REQ_GPIO_VALUE) {
+			int v = md1_rpc_band_gpio(idx);
+
+			if (v >= 0)
+				out_val[i] = v;
+		}
+	}
+}
+
+static void md1_rpc_log_band(u8 valid, int max, const u32 *num,
+			     const u32 *val)
+{
+	int i;
+
+	for (i = 0; i < max; i++)
+		if (valid & (1 << i))
+			pr_info("md1_cldma: band pin[%d] num=0x%x val=0x%x\n",
+				i, num[i], val[i]);
+}
+
+struct md1_rpc_pack {
+	u32 len;
+	const void *data;
+};
+
+static void md1_rpc_send(struct md1_cldma *c, const struct md1_ccci_header *h,
+			 u32 op_id, const struct md1_rpc_pack *packs, int n)
+{
+	size_t len = 16 + 4 + 4;
+	struct sk_buff *out;
+	u8 *o;
+	int i;
+
+	for (i = 0; i < n; i++)
+		len += 4 + ALIGN(packs[i].len, 4);
+
+	out = alloc_skb(len, GFP_ATOMIC);
+	if (!out)
+		return;
+	o = skb_put(out, len);
+	memset(o, 0, len);
+	*(u32 *)(o + 0) = 0;
+	*(u32 *)(o + 4) = len;
+	*(u32 *)(o + 8) = md1_chword(c, CCCI_CH_RPC_TX);
+	*(u32 *)(o + 12) = h->reserved;
+	*(u32 *)(o + 16) = op_id | MD1_RPC_RESP_ID;
+	*(u32 *)(o + 20) = n;
+	o += 24;
+	for (i = 0; i < n; i++) {
+		*(u32 *)o = packs[i].len;
+		o += 4;
+		memcpy(o, packs[i].data, packs[i].len);
+		o += ALIGN(packs[i].len, 4);
+	}
+	{
+		int ret = md1_cldma_send_skb(1, out, 0);
+
+		if (ret)
+			pr_err("md1_cldma: rpc reply not sent: %d\n", ret);
+	}
+}
+
+static void md1_rpc_dump_params(const u8 *p0, u32 l0, u32 n, u32 op)
+{
+	pr_info("md1_cldma: rpc req op=0x%x n=%u p0len=%u\n", op, n, l0);
+	if (!p0 || op != 0x4009)
+		return;
+
+	if (l0 == sizeof(struct md1_rpc_gpio_adc_in)) {
+		const struct md1_rpc_gpio_adc_in *in = (const void *)p0;
+		int i;
+
+		pr_info("md1_cldma: gpio_adc req=0x%x valid=0x%x adc='%.*s' cnt=%u\n",
+			in->req_mask, in->valid_mask, MD1_ADC_NAME_LEN,
+			in->adc_name, in->adc_count);
+		for (i = 0; i < MD1_GPIO_MAX; i++)
+			if (in->valid_mask & (1 << i))
+				pr_info("md1_cldma: gpio[%d]='%.*s'\n", i,
+					MD1_GPIO_NAME_LEN, in->gpio_name[i]);
+	} else if (l0 == sizeof(struct md1_rpc_gpio_adc_in_v2)) {
+		const struct md1_rpc_gpio_adc_in_v2 *in = (const void *)p0;
+		int i;
+
+		pr_info("md1_cldma: gpio_adc v2 req=0x%x valid=0x%x adc='%.*s' cnt=%u\n",
+			in->req_mask, in->valid_mask, MD1_ADC_NAME_LEN,
+			in->adc_name, in->adc_count);
+		for (i = 0; i < MD1_GPIO_MAX_V2; i++)
+			if (in->valid_mask & (1 << i))
+				pr_info("md1_cldma: gpio[%d]='%.*s'\n", i,
+					MD1_GPIO_NAME_LEN, in->gpio_name[i]);
+	}
+}
+
 static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
 {
 	struct md1_ccci_header *h = (void *)skb->data;
-	const size_t len = 16 + 4 + 4 + 2 * (4 + 4);
-	struct sk_buff *out;
-	u32 op_id = 0, para_num = 0, type = 0, val = 0xFFFFFFFFu;
-	u32 off, plen, chword;
-	u8 *o;
+	static const u32 sint = 0xFFFFFFFFu;
+	u32 op_id = 0, para_num = 0, type = 0;
+	u32 off, plen;
+	const u8 *p0 = NULL;
+	u32 l0 = 0;
 
 	if (skb->len < 24) {
 		pr_info("md1_cldma: rpc short pkt len=%u ch=%u\n", skb->len,
@@ -1611,45 +2161,203 @@ static void md1_rpc_reply(struct md1_cldma *c, struct sk_buff *skb)
 		for (i = 0; i < para_num && off + 4 <= skb->len; i++) {
 			memcpy(&plen, skb->data + off, 4);
 			off += 4;
+			if (i == 0) {
+				p0 = skb->data + off;
+				l0 = plen;
+			}
 			if (i == para_num - 1 && plen >= 4 && off + 4 <= skb->len)
 				memcpy(&type, skb->data + off, 4);
-			off += (plen + 3) & ~3u;
+			off += ALIGN(plen, 4);
+			if (off > skb->len)
+				break;
 		}
 	}
 
-	if (op_id == 0x4005 && type < 7)
-		val = md1_eint_attr[type];
+	md1_rpc_dump_params(p0, l0, para_num, op_id);
 
-	out = alloc_skb(len, GFP_ATOMIC);
-	if (!out) {
-		dev_kfree_skb(skb);
-		return;
+	switch (op_id) {
+	case 0x4002:	/* GPIO number by name */
+	case 0x4003: {	/* ADC channel by name */
+		u32 ret = (u32)MD1_FS_FUNC_FAIL;
+		struct md1_rpc_pack pk[2];
+
+		if (p0 && l0) {
+			if (op_id == 0x4002) {
+				int idx = md1_rpc_band_index((const char *)p0, l0);
+
+				if (idx >= 0)
+					ret = md1_band_gpio_num[idx];
+			} else {
+				int ch = md1_rpc_adc_info((const char *)p0, l0);
+
+				if (ch >= 0)
+					ret = ch;
+			}
+		}
+		pk[0] = (struct md1_rpc_pack){ 4, &ret };
+		pk[1] = (struct md1_rpc_pack){ 4, &ret };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
 	}
-	o = skb_put(out, len);
-	memset(o, 0, len);
-	*(u32 *)(o + 0) = 0;
-	*(u32 *)(o + 4) = len;
-	/* Stock reuses the request buffer, so seq_num/assert_bit survive and
-	 * only the channel is replaced. */
-	chword = md1_chword(c, CCCI_CH_RPC_TX);
-	*(u32 *)(o + 8) = chword;
-	*(u32 *)(o + 12) = h->reserved;
-	*(u32 *)(o + 16) = op_id | RPC_API_RESP_ID;
-	*(u32 *)(o + 20) = 2;		/* ret + value */
-	*(u32 *)(o + 24) = 4;
-	*(u32 *)(o + 28) = (val == 0xFFFFFFFFu) ? 0xFFFFFFFFu : 0;
-	*(u32 *)(o + 32) = 4;
-	*(u32 *)(o + 36) = val;
+	case 0x4006:	/* GPIO value by number */
+	case 0x4007: {	/* ADC value by channel */
+		u32 val = sint;
+		struct md1_rpc_pack pk[2];
 
-	pr_info("md1_cldma: rpc op=0x%x type=%u val=0x%x\n", op_id, type, val);
-	md1_dump_tx("rpc", o, len);
+		if (p0 && l0 >= 4) {
+			u32 num;
+
+			memcpy(&num, p0, 4);
+			if (op_id == 0x4006) {
+				int v = md1_rpc_band_gpio(md1_rpc_num_index(num));
+
+				if (v >= 0)
+					val = v;
+			}
+		}
+		pk[0] = (struct md1_rpc_pack){ 4, &val };
+		pk[1] = (struct md1_rpc_pack){ 4, &val };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
+	}
+	case 0x4005: {	/* EINT attribute */
+		u32 val = sint, ret = sint;
+		struct md1_rpc_pack pk[2];
+
+		if (type < 7) {
+			val = md1_eint_attr[type];
+			ret = 0;
+		}
+		pk[0] = (struct md1_rpc_pack){ 4, &ret };
+		pk[1] = (struct md1_rpc_pack){ 4, &val };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
+	}
+	case 0x4008: {	/* RF clock buffer */
+		struct md1_rpc_clkbuf_result r;
+		u32 count = 0, afc = 0, ret = 0;
+		struct md1_rpc_pack pk[2];
+
+		if (p0 && l0 >= 2)
+			memcpy(&count, p0, 2);
+		if (p0 && l0 >= 6)
+			memcpy(&afc, p0 + 2, 4);
+
+		memset(&r, 0, sizeof(r));
+		if (count == MD1_CLKBUF_COUNT) {
+			int i;
+
+			r.count = MD1_CLKBUF_COUNT;
+			for (i = 0; i < MD1_CLKBUF_COUNT; i++) {
+				r.status[i] = md1_clkbuf_status[i];
+				r.swctrl[i] = md1_clkbuf_swctrl[i];
+				r.driving[i] = md1_clkbuf_driving[i];
+			}
+			md1_rpc_save_afc(afc);
+			md1_rpc_clkbuf_on();
+		} else {
+			pr_err("md1_cldma: rpc 0x4008 wrong count %u\n", count);
+			r.count = 0xFF;
+		}
+		pr_info("md1_cldma: rpc 0x4008 count=%u afc=0x%x\n", count, afc);
+		pk[0] = (struct md1_rpc_pack){ 4, &ret };
+		pk[1] = (struct md1_rpc_pack){ sizeof(r), &r };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
+	}
+	case 0x4009: {	/* GPIO / ADC */
+		u32 ret = 0;
+		struct md1_rpc_pack pk[2];
+
+		if (l0 == sizeof(struct md1_rpc_gpio_adc_in)) {
+			struct md1_rpc_gpio_adc_in in;
+			struct md1_rpc_gpio_adc_out out;
+
+			memcpy(&in, p0, sizeof(in));
+			/* 0xF in every field is the stock "not found". */
+			memset(&out, 0x0f, sizeof(out));
+			md1_rpc_fill_band(c, in.req_mask, in.valid_mask,
+					  &in.gpio_name[0][0],
+					  MD1_GPIO_NAME_LEN, MD1_GPIO_MAX,
+					  in.gpio_num, out.gpio_num,
+					  out.gpio_val);
+			if (in.req_mask & MD1_RPC_REQ_ADC_PIN) {
+				int ch = md1_rpc_adc_info(in.adc_name,
+							  sizeof(in.adc_name));
+
+				if (ch >= 0)
+					out.adc_num = ch;
+			}
+			md1_rpc_log_band(in.valid_mask, MD1_GPIO_MAX,
+					 out.gpio_num, out.gpio_val);
+			pk[0] = (struct md1_rpc_pack){ 4, &ret };
+			pk[1] = (struct md1_rpc_pack){ sizeof(out), &out };
+			md1_rpc_send(c, h, op_id, pk, 2);
+		} else if (l0 == sizeof(struct md1_rpc_gpio_adc_in_v2)) {
+			struct md1_rpc_gpio_adc_in_v2 in;
+			struct md1_rpc_gpio_adc_out_v2 out;
+
+			memcpy(&in, p0, sizeof(in));
+			memset(&out, 0x0f, sizeof(out));
+			md1_rpc_fill_band(c, in.req_mask, in.valid_mask,
+					  &in.gpio_name[0][0],
+					  MD1_GPIO_NAME_LEN,
+					  MD1_GPIO_MAX_V2, in.gpio_num,
+					  out.gpio_num, out.gpio_val);
+			if (in.req_mask & MD1_RPC_REQ_ADC_PIN) {
+				int ch = md1_rpc_adc_info(in.adc_name,
+							  sizeof(in.adc_name));
+
+				if (ch >= 0)
+					out.adc_num = ch;
+			}
+			md1_rpc_log_band(in.valid_mask, MD1_GPIO_MAX_V2,
+					 out.gpio_num, out.gpio_val);
+			pk[0] = (struct md1_rpc_pack){ 4, &ret };
+			pk[1] = (struct md1_rpc_pack){ sizeof(out), &out };
+			md1_rpc_send(c, h, op_id, pk, 2);
+		} else {
+			u32 err = MD1_FS_PARAM_ERROR;
+
+			pr_err("md1_cldma: rpc 0x4009 unknown size %u\n", l0);
+			pk[0] = (struct md1_rpc_pack){ 4, &err };
+			pk[1] = (struct md1_rpc_pack){ 4, &err };
+			md1_rpc_send(c, h, op_id, pk, 2);
+		}
+		break;
+	}
+	case 0x400a: {	/* USIM2NFC: stock echoes lock_vsim1 */
+		u32 ret = 0;
+		u8 lock = 0;
+		struct md1_rpc_pack pk[2];
+
+		if (p0 && l0 >= 1)
+			lock = p0[0];
+		pr_info("md1_cldma: rpc 0x400a lock_vsim1=%u\n", lock);
+		pk[0] = (struct md1_rpc_pack){ 4, &ret };
+		pk[1] = (struct md1_rpc_pack){ 1, &lock };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
+	}
+	case 0x400b: {	/* DSP EMI MPU setting: success, request=0 */
+		u32 ret = 0, req = 0;
+		struct md1_rpc_pack pk[2];
+
+		pk[0] = (struct md1_rpc_pack){ 4, &ret };
+		pk[1] = (struct md1_rpc_pack){ 4, &req };
+		md1_rpc_send(c, h, op_id, pk, 2);
+		break;
+	}
+	default: {	/* like stock: one pack with FS_NO_OP */
+		u32 ret = MD1_FS_NO_OP;
+		struct md1_rpc_pack pk[1] = { { 4, &ret } };
+
+		pr_info("md1_cldma: rpc op=0x%x not supported\n", op_id);
+		md1_rpc_send(c, h, op_id, pk, 1);
+		break;
+	}
+	}
 	dev_kfree_skb(skb);
-	{
-		int ret = md1_cldma_send_skb(1, out, 0);
-
-		if (ret)
-			pr_err("md1_cldma: rpc reply not sent: %d\n", ret);
-	}
 }
 
 static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
@@ -1670,8 +2378,14 @@ static void md1_q1_demux_cb(struct sk_buff *skb, void *priv)
 		md1_rpc_reply(c, skb);
 		return;
 	}
+	if (h->channel == CCCI_CH_IPC_RX) {
+		pr_info_ratelimited("md1_cldma: q1 IPC task=0x%x len=%u\n",
+				    h->reserved, skb->len);
+		dev_kfree_skb(skb);
+		return;
+	}
 	if (h->channel == CCCI_CH_FS_RX) {
-		md1_fs_reply(c, skb);
+		md1_fs_rx(c, skb);
 		return;
 	}
 	{
@@ -1769,6 +2483,8 @@ static void md1_tx_work(struct work_struct *work)
 	struct md1_cldma *c = to_cldma_from_work(work, true);
 	int i;
 
+	if (READ_ONCE(c->exception))
+		return;
 	for (i = 0; i < CLDMA_QUEUE_NUM; i++)
 		md1_tx_collect(c, &c->tx[i], i);
 }
@@ -1778,6 +2494,8 @@ static void md1_rx_work(struct work_struct *work)
 	struct md1_cldma *c = to_cldma_from_work(work, false);
 	int i;
 
+	if (READ_ONCE(c->exception))
+		return;
 	for (i = 0; i < CLDMA_QUEUE_NUM; i++)
 		md1_rx_refill(c, &c->rx[i], i);
 }
@@ -1793,6 +2511,22 @@ static void md1_ccif_send(struct md1_cldma *c, unsigned int ch)
 	writel(ch & 0x1f, ap + APCCIF_TCHNUM);
 }
 
+static void md1_cldma_hw_stop_irq(struct md1_cldma *c)
+{
+	void __iomem *pdn = c->win[W_PDN_AP];
+	void __iomem *ao = c->win[W_AO_AP];
+
+	/* Mask CLDMA interrupts and stop both DMA directions immediately.
+	 * The modem resets its rings during the exception flow; leaving
+	 * the AP side DMA running wedges the interconnect. */
+	writel(0xffffffff, pdn + CLDMA_AP_L2TIMSR0);
+	writel(0xffffffff, ao + CLDMA_AP_L2RIMSR0);
+	writel(0x7f, pdn + CLDMA_AP_UL_STOP_CMD);
+	writel(0x7f, pdn + CLDMA_AP_SO_STOP_CMD);
+	readl(pdn + CLDMA_AP_UL_STOP_CMD);
+	readl(pdn + CLDMA_AP_SO_STOP_CMD);
+}
+
 static irqreturn_t md1_ccif_isr(int irq, void *data)
 {
 	struct md1_cldma *c = data;
@@ -1803,18 +2537,31 @@ static irqreturn_t md1_ccif_isr(int irq, void *data)
 
 	/* MD exception flow: the modem waits for these handshake acks,
 	 * otherwise it keeps re-raising the level IRQ. */
-	if (ch & (1 << 1))	/* D2H_EXCEPTION_INIT */
+	if (ch & (1 << 1)) {	/* D2H_EXCEPTION_INIT */
+		/* The modem resets its CLDMA rings during the exception
+		 * flow; touching them from the AP afterwards wedges the
+		 * bus, so stop all ring work until the next power-on. */
+		WRITE_ONCE(c->exception, true);
+		md1_cldma_hw_stop_irq(c);
 		md1_ccif_send(c, 1);	/* H2D_EXCEPTION_ACK */
+		if (c->crash) {
+			memcpy_toio(c->crash, "MD1CRSH2", 8);
+			memcpy_toio(c->crash + 0x1000, c->smem, 0x2000);
+			dsb(sy);
+		}
+		if (restart_on_exception) {
+			pr_emerg("md1_cldma: MD1 exception, restarting AP\n");
+			emergency_restart();
+		}
+	}
 	if (ch & (1 << 3))	/* D2H_EXCEPTION_CLEARQ_DONE */
 		md1_ccif_send(c, 2);	/* H2D_EXCEPTION_CLEARQ_ACK */
 	if (ch & (1 << 6)) {	/* AP_MD_SEQ_ERROR */
-		void *sm = memremap(MD1_SMEM_BASE, 0x1000, MEMREMAP_WB);
-
-		if (sm) {
+		if (c->smem)
 			pr_err("md1_cldma: MD seq error, smem[0x34]=0x%x\n",
-			       *(u32 *)((u8 *)sm + 0x34));
-			memunmap(sm);
-		}
+			       *(u32 *)((u8 *)c->smem + 0x34));
+		else
+			pr_err("md1_cldma: MD seq error (smem not mapped)\n");
 	}
 	return IRQ_HANDLED;
 }
@@ -1829,31 +2576,53 @@ static irqreturn_t md1_cldma_isr(int irq, void *data)
 {
 	struct md1_cldma *c = data;
 	void __iomem *pdn = c->win[W_PDN_AP];
-	u32 tis, ris, mask;
+	void __iomem *ao = c->win[W_AO_AP];
+	u32 raw_tis, raw_ris, timr, rimr, tis, ris;
+	unsigned int i;
 
-	tis = readl(pdn + CLDMA_AP_L2TISAR0);
-	ris = readl(pdn + CLDMA_AP_L2RISAR0);
-	mask = c->capability ? c->capability : CLDMA_QUEUE_NUM;
-	if (mask > CLDMA_QUEUE_NUM)
-		mask = CLDMA_QUEUE_NUM;
-	mask = (1u << mask) - 1;
-	tis &= mask | (CLDMA_INT_ERROR & (mask << 16));
-	ris &= mask | (CLDMA_INT_ERROR & (mask << 16));
+	raw_tis = readl(pdn + CLDMA_AP_L2TISAR0);
+	raw_ris = readl(pdn + CLDMA_AP_L2RISAR0);
+	timr = readl(pdn + CLDMA_AP_L2TIMR0);
+	rimr = readl(ao + CLDMA_AP_L2RIMR0);
+	tis = raw_tis & ~timr;
+	ris = raw_ris & ~rimr;
+
+	if (unlikely((raw_tis | raw_ris) & CLDMA_INT_ERROR))
+		pr_info_ratelimited("md1_cldma: CLDMA error T=%08x R=%08x L3T=%08x L3R=%08x\n",
+				    raw_tis, raw_ris,
+				    readl(pdn + CLDMA_AP_L3TISAR0),
+				    readl(pdn + CLDMA_AP_L3RISAR0));
 
 	if (!tis && !ris)
 		return IRQ_NONE;
 
-	writel(tis, pdn + CLDMA_AP_L2TISAR0);
-	writel(ris, pdn + CLDMA_AP_L2RISAR0);
+	if (tis)
+		writel(tis, pdn + CLDMA_AP_L2TISAR0);
+	if (ris)
+		writel(ris, pdn + CLDMA_AP_L2RISAR0);
+	/* Errors are masked, but clear the latched bits too (stock acks
+	 * them because it leaves error interrupts enabled). */
+	if (raw_tis & CLDMA_INT_ERROR)
+		writel(raw_tis & CLDMA_INT_ERROR, pdn + CLDMA_AP_L2TISAR0);
+	if (raw_ris & CLDMA_INT_ERROR)
+		writel(raw_ris & CLDMA_INT_ERROR, pdn + CLDMA_AP_L2RISAR0);
+	if (ris & CLDMA_INT_DONE)
+		writel(readl(pdn + CLDMA_AP_CLDMA_IP_BUSY),
+		       pdn + CLDMA_AP_CLDMA_IP_BUSY);
+
+	/* Mask the queue that just completed before waking the worker.  It
+	 * is reopened after the ring has been collected/rearmed. */
+	for (i = 0; i < CLDMA_QUEUE_NUM; i++) {
+		if (tis & BIT(i))
+			writel(BIT(i), pdn + CLDMA_AP_L2TIMSR0);
+		if (ris & BIT(i))
+			writel(BIT(i), ao + CLDMA_AP_L2RIMSR0);
+	}
 
 	if (tis & CLDMA_INT_DONE)
 		queue_work(c->wq, &c->tx_work);
 	if (ris & CLDMA_INT_DONE)
 		queue_work(c->wq, &c->rx_work);
-	if (tis & CLDMA_INT_ERROR)
-		c->tx[0].errors++;
-	if (ris & CLDMA_INT_ERROR)
-		c->rx[0].errors++;
 
 	return IRQ_HANDLED;
 }
@@ -1893,9 +2662,10 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 	if (c->started)
 		return -EBUSY;
 
-	md1_pll_on(c);
-
-	/* Stock md_cd_power_on(): enable MD1 source clock in infracfg_ao. */
+	/* Stock md_cd_power_on(): the MD1 source clock must be running
+	 * before any MD-domain register (PLL/CLKSW) is touched.  When the
+	 * modem rails were just power-cycled the AP bus hangs otherwise. */
+	pr_info("md1_cldma: start: srcclkena\n");
 	{
 		void __iomem *infra = ioremap(0x10001000, 0x1000);
 
@@ -1909,8 +2679,16 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 		}
 	}
 
+	pr_info("md1_cldma: start: md pll\n");
+	md1_pll_on(c);
+
+	pr_info("md1_cldma: start: cldma hw reset\n");
+	md1_cldma_hw_reset();
+	pr_info("md1_cldma: start: hw reset\n");
 	md1_hw_reset(c);
+	pr_info("md1_cldma: start: ccif init\n");
 	md1_ccif_init(c);
+	pr_info("md1_cldma: start: rings\n");
 	mask = (1u << CLDMA_QUEUE_NUM) - 1;
 
 	for (i = 0; i < CLDMA_QUEUE_NUM; i++) {
@@ -1926,11 +2704,16 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 	readl(pdn + CLDMA_AP_UL_START_CMD); /* dummy read */
 	writel(mask, pdn + CLDMA_AP_SO_START_CMD);
 	readl(pdn + CLDMA_AP_SO_START_CMD);
-	/* Mask everything, then unmask DONE|ERROR for our six queues. */
+	/* Mask everything and drop stale status, then unmask DONE for our
+	 * six queues.  Error interrupts stay masked: we only log them, and
+	 * an uncleared queue error otherwise keeps the level IRQ asserted
+	 * and starves CPU0 (seen during SIM/RF init). */
 	writel(0xffffffff, pdn + CLDMA_AP_L2TIMSR0);
 	writel(0xffffffff, ao + CLDMA_AP_L2RIMSR0);
-	writel(mask | (mask << 16), pdn + CLDMA_AP_L2TIMCR0);
-	writel(mask | (mask << 16), ao + CLDMA_AP_L2RIMCR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2TISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2RISAR0);
+	writel(mask, pdn + CLDMA_AP_L2TIMCR0);
+	writel(mask, ao + CLDMA_AP_L2RIMCR0);
 
 	c->started = true;
 	/* The runtime query is sent once, when the modem asks for it:
@@ -1942,11 +2725,40 @@ static int md1_cldma_start_locked(struct md1_cldma *c)
 static void md1_cldma_stop_locked(struct md1_cldma *c)
 {
 	void __iomem *pdn = c->win[W_PDN_AP];
+	void __iomem *ao = c->win[W_AO_AP];
+	u32 val;
+	int i;
 
 	writel(0xffffffff, pdn + CLDMA_AP_L2TIMSR0);
-	writel(0xffffffff, c->win[W_AO_AP] + CLDMA_AP_L2RIMSR0);
+	writel(0xffffffff, ao + CLDMA_AP_L2RIMSR0);
+
 	writel(0x7f, pdn + CLDMA_AP_UL_STOP_CMD);
+	readl(pdn + CLDMA_AP_UL_STOP_CMD);
+	for (i = 0; i < 100000; i++) {
+		val = readl(pdn + CLDMA_AP_UL_STATUS);
+		if (!val)
+			break;
+		udelay(1);
+	}
+
 	writel(0x7f, pdn + CLDMA_AP_SO_STOP_CMD);
+	readl(pdn + CLDMA_AP_SO_STOP_CMD);
+	for (i = 0; i < 100000; i++) {
+		val = readl(ao + CLDMA_AP_SO_STATUS);
+		if (!val)
+			break;
+		udelay(1);
+	}
+
+	/* Drop pending status/error bits and the IP-busy latch before the
+	 * next start.  Without this a post-error recover can leave the RX
+	 * engine stopped with L2RISAR0's queue-error bit stuck. */
+	writel(0xffffffff, pdn + CLDMA_AP_L2TISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2RISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L3TISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L3RISAR0);
+	writel(readl(pdn + CLDMA_AP_CLDMA_IP_BUSY),
+	       pdn + CLDMA_AP_CLDMA_IP_BUSY);
 	c->started = false;
 }
 
@@ -2012,7 +2824,7 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 		return -EINVAL;
 	mutex_lock(&md1_cldma_api_lock);
 	c = md1_cldma_ctrl;
-	if (!c || !c->started) {
+	if (!c || !c->started || READ_ONCE(c->exception)) {
 		mutex_unlock(&md1_cldma_api_lock);
 		dev_kfree_skb(skb);
 		return -ENODEV;
@@ -2145,14 +2957,281 @@ out:
 	if (dcm) iounmap(dcm);
 }
 
+extern int md1_image_reload(void);
+extern phys_addr_t md1_image_base(void);
+extern size_t md1_image_size(void);
+
+static struct regmap *md1_pmic_regmap(void);
+
+/* SIM1 signals live on GPIO39 (SCLK), GPIO40 (SRST), GPIO41 (SIO) and
+ * must be muxed to the SIM function (mode 1).  The stock sim_switch_init()
+ * also configures their directions and pulls through IOCFG_0 (PUPD register
+ * at 0x100020d0, 3-bit pull field per pin): SCLK/SRST are outputs with
+ * pull-down, SIO is an input with pull-up (open-drain data line), all pins
+ * have input-enable (IES) set and Schmitt trigger (SMT) off.
+ * SIM2 GPIO36..38 are configured the same way. */
+struct md1_sim_pin_cfg {
+	u8 pin;
+	bool out;
+	bool pull_up;
+};
+
+static void md1_sim_pins_mode(void)
+{
+	static const struct md1_sim_pin_cfg pins[] = {
+		{ 39, true,  false }, /* SIM1 SCLK */
+		{ 40, true,  false }, /* SIM1 SRST */
+		{ 41, false, true  }, /* SIM1 SIO */
+		{ 36, false, true  }, /* SIM2 SIO */
+		{ 37, true,  false }, /* SIM2 SRST */
+		{ 38, true,  false }, /* SIM2 SCLK */
+	};
+	void __iomem *g = ioremap(0x10005000, 0x1000);
+	void __iomem *io = ioremap(0x10002000, 0x1000);
+	unsigned int i;
+
+	if (!g || !io) {
+		pr_warn("md1_cldma: cannot map GPIO/IOCFG for SIM pins\n");
+		goto out;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(pins); i++) {
+		const struct md1_sim_pin_cfg *pcfg = &pins[i];
+		unsigned int pin = pcfg->pin;
+		unsigned int within = pin % 10;
+		unsigned int shift = within < 5 ? within * 3 :
+				     16 + (within - 5) * 3;
+		u32 reg = 0x300 + 0x10 * (pin / 10);
+		u32 dreg = 0x10 * (pin / 32);
+		u32 dbit = BIT(pin % 32);
+		u32 pshift = (pin - 36) * 4;
+		u32 gbit = BIT(pin >= 39 ? 12 : 11);
+		u32 v, old_mode, old_dir, old_pupd, field;
+		u32 ies, smt;
+
+		/* PUPD field: bit0 = pull enable, bit2 = 0 up / 1 down. */
+		v = readl(io + 0xd0);
+		old_pupd = (v >> pshift) & 0x7;
+		field = pcfg->pull_up ? 0x1 : 0x5;
+		v &= ~(0xfu << pshift);
+		v |= field << pshift;
+		writel(v, io + 0xd0);
+
+		/* IES on, SMT off (one bit per SIM interface group). */
+		v = readl(io + 0x00);
+		v |= gbit;
+		writel(v, io + 0x00);
+		v = readl(io + 0x10);
+		v &= ~gbit;
+		writel(v, io + 0x10);
+
+		/* Direction and idle level before switching the mux. */
+		v = readl(g + dreg);
+		old_dir = (v & dbit) ? 1 : 0;
+		if (pcfg->out)
+			v |= dbit;
+		else
+			v &= ~dbit;
+		writel(v, g + dreg);
+		v = readl(g + 0x100 + dreg);
+		v &= ~dbit;
+		writel(v, g + 0x100 + dreg);
+
+		/* Finally mux the pin to its SIM function (mode 1). */
+		v = readl(g + reg);
+		old_mode = (v >> shift) & 0x7;
+		v &= ~(0x7u << shift);
+		v |= 1u << shift;
+		writel(v, g + reg);
+
+		ies = (readl(io + 0x00) & gbit) ? 1 : 0;
+		smt = (readl(io + 0x10) & gbit) ? 1 : 0;
+		pr_info("md1_cldma: SIM pin %u mode %u->1 dir %u->%u pupd 0x%x->0x%x ies=%u smt=%u\n",
+			pin, old_mode, old_dir, pcfg->out ? 1 : 0, old_pupd,
+			field, ies, smt);
+	}
+
+	/* SIM hot-plug inputs GPIO45 (SIM1) and GPIO46 (SIM2) are in
+	 * IOCFG_1: mode 1, input, pull-up, IES on, SMT off (stock values). */
+	writel(readl(io + 0x260) | BIT(5) | BIT(6), io + 0x260);
+	writel(readl(io + 0x280) | BIT(5) | BIT(6), io + 0x280);
+	writel(readl(io + 0x000) | BIT(2), io + 0x000);
+	writel(readl(io + 0x010) & ~BIT(2), io + 0x010);
+	{
+		u32 hpins[2] = { 45, 46 };
+		unsigned int j;
+
+		for (j = 0; j < 2; j++) {
+			unsigned int pin = hpins[j];
+			unsigned int within = pin % 10;
+			unsigned int shift = within < 5 ? within * 3 :
+					     16 + (within - 5) * 3;
+			u32 reg = 0x300 + 0x10 * (pin / 10);
+			u32 dreg = 0x10 * (pin / 32);
+			u32 dbit = BIT(pin % 32);
+			u32 v;
+
+			v = readl(g + dreg);
+			writel(v & ~dbit, g + dreg);
+			v = readl(g + 0x100 + dreg);
+			writel(v & ~dbit, g + 0x100 + dreg);
+			v = readl(g + reg);
+			v = (v & ~(0x7u << shift)) | (1u << shift);
+			writel(v, g + reg);
+		}
+		pr_info("md1_cldma: SIM hotplug pins 45/46 mode=1, din45=%u din46=%u\n",
+			readl(g + 0x200 + 0x10) & BIT(13) ? 1 : 0,
+			readl(g + 0x200 + 0x10) & BIT(14) ? 1 : 0);
+	}
+
+	pr_info("md1_cldma: IOCFG0 pupd=0x%08x ies=0x%08x smt=0x%08x\n",
+		readl(io + 0xd0), readl(io + 0x00), readl(io + 0x10));
+	pr_info("md1_cldma: IOCFG1 pulls=0x%08x/%08x ies=0x%x smt=0x%x\n",
+		readl(io + 0x260), readl(io + 0x280),
+		readl(io + 0x000), readl(io + 0x010));
+out:
+	if (g)
+		iounmap(g);
+	if (io)
+		iounmap(io);
+}
+
+/* Read-only view of the SIM LDO state, so a failing CPIN can be told
+ * apart from a missing card without triggering another modem assert. */
+static void md1_sim_ldo_log(void)
+{
+	struct regmap *map = md1_pmic_regmap();
+	unsigned int v1 = 0, a1 = 0, v2 = 0, a2 = 0;
+
+	if (!map) {
+		pr_warn("md1_cldma: SIM LDO: PMIC regmap unavailable\n");
+		return;
+	}
+	regmap_read(map, 0x0a1c, &v1);	/* VSIM1_CON0 */
+	regmap_read(map, 0x0aee, &a1);	/* VSIM1_ANA_CON0 */
+	regmap_read(map, 0x0a22, &v2);	/* VSIM2_CON0 */
+	regmap_read(map, 0x0af2, &a2);	/* VSIM2_ANA_CON0 */
+	pr_info("md1_cldma: SIM LDO VSIM1 con=0x%x ana=0x%x en=%u en_qi=%u vosel=%u\n",
+		v1, a1, (v1 >> 1) & 1, (v1 >> 15) & 1, (a1 >> 8) & 7);
+	pr_info("md1_cldma: SIM LDO VSIM2 con=0x%x ana=0x%x en=%u en_qi=%u vosel=%u\n",
+		v2, a2, (v2 >> 1) & 1, (v2 >> 15) & 1, (a2 >> 8) & 7);
+}
+
+/* VSIM1/2_VOSEL table (vendor pmic.c mt6351_VSIM1_voltages[]):
+ * 0=1.2V 1=1.3V 2=1.7V 3=1.8V 4=1.86V 5=2.76V 6=3.0V 7=3.1V.
+ * The stock phone runs SIM1 at 1.8 V (VOSEL=3). */
+static int sim_ldo_vosel = 3;
+module_param(sim_ldo_vosel, int, 0644);
+MODULE_PARM_DESC(sim_ldo_vosel, "VSIM1 voltage selector (3=1.8V, 6=3.0V)");
+
+/* LDO_VSIMx_CON0 control bits from the stock PMIC state:
+ * mode_set=1, en=bit1, mode_ctrl=0, on_ctrl=0, srclk_mode_sel=3,
+ * stbtd=1, srclk_en_sel=3.  Bits 8/14/15 are analog readback. */
+#define MD1_VSIM_CON_CTRL_MASK	0x3eef
+#define MD1_VSIM_CON_CTRL_VAL	0x1a61
+
+static int md1_sim_ldo_set(bool on)
+{
+	struct regmap *map = md1_pmic_regmap();
+	unsigned int vsel, con;
+	int ret;
+
+	if (!map) {
+		pr_warn("md1_cldma: SIM LDO: PMIC regmap unavailable\n");
+		return -ENODEV;
+	}
+	vsel = (sim_ldo_vosel < 0 || sim_ldo_vosel > 7) ? 3 : sim_ldo_vosel;
+	con = MD1_VSIM_CON_CTRL_VAL;
+	if (on) {
+		/* Use the same 3.0/1.8 V table as stock. */
+		ret = regmap_update_bits(map, 0x0aee, 0x7 << 8, vsel << 8);
+		con |= BIT(1);
+		ret |= regmap_update_bits(map, 0x0a1c,
+					   MD1_VSIM_CON_CTRL_MASK, con);
+	} else {
+		ret = regmap_update_bits(map, 0x0a1c,
+					  MD1_VSIM_CON_CTRL_MASK, con);
+	}
+	/* Keep SIM2's rail off, as stock does when no card is in SIM2. */
+	ret |= regmap_update_bits(map, 0x0a22, MD1_VSIM_CON_CTRL_MASK,
+				  MD1_VSIM_CON_CTRL_VAL);
+	if (ret)
+		pr_warn("md1_cldma: SIM LDO %s failed: %d\n",
+			on ? "enable" : "disable", ret);
+	return ret;
+}
+
+static ssize_t sim_ldo_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	bool on;
+	int val, ret;
+
+	/* 1 / 30: on at 3.0 V, 18: on at 1.8 V, 0: off */
+	if (sscanf(buf, "%d", &val) != 1)
+		return -EINVAL;
+	if (val == 18) {
+		sim_ldo_vosel = 3;
+		on = true;
+	} else if (val == 30) {
+		sim_ldo_vosel = 6;
+		on = true;
+	} else if (val == 0) {
+		on = false;
+	} else if (val == 1) {
+		on = true;
+	} else {
+		return -EINVAL;
+	}
+	ret = md1_sim_ldo_set(on);
+	md1_sim_ldo_log();
+	return ret ? ret : count;
+}
+
+#define MT6351_TOP_RST_MISC	0x02b6
+
+/* mtk-pmic-keys runs later than mt6755-keys and, without DT properties,
+ * clears PWRKEY_RST_EN/TD (LP_DISABLE).  Put the 5 s one-key reset back
+ * after it has probed. */
+static void md1_pmic_lprst_restore(void)
+{
+	struct regmap *map = md1_pmic_regmap();
+	unsigned int v = 0;
+
+	if (!map)
+		return;
+	regmap_update_bits(map, MT6351_TOP_RST_MISC, 0x3 << 12, 3 << 12);
+	regmap_update_bits(map, MT6351_TOP_RST_MISC, BIT(10), 0);
+	regmap_update_bits(map, MT6351_TOP_RST_MISC, BIT(8), 0);
+	regmap_update_bits(map, MT6351_TOP_RST_MISC, BIT(9), BIT(9));
+	regmap_read(map, MT6351_TOP_RST_MISC, &v);
+	pr_info("md1_cldma: TOP_RST_MISC restored to 0x%04x (one-key 5s reset)\n",
+		v);
+}
+
 static int md1_boot_modem(struct md1_cldma *c)
 {
 	void __iomem *bpi, *rgu, *l1rgu, *bootvec;
+	int ret;
 
 	/* LK already loaded the MD1 image and programmed the bank remap
 	 * (ccci_md0 at 0x8c000000, ccci_share_mem at 0x96000000).  Touching
 	 * either from here would fight the bootloader, so only the power-on
 	 * tail is repeated: PMIC, PLL, WDT keys and the boot vector. */
+
+	md1_sim_pins_mode();
+	md1_sim_ldo_log();
+	md1_pmic_lprst_restore();
+
+	/* Load the firmware from the phone's own partitions.  LK used to
+	 * preload it, but doing it here makes the bring-up self-contained
+	 * and lets recover() restart the modem after a rail power cycle. */
+	ret = md1_image_reload();
+	if (ret)
+		pr_warn("md1_cldma: firmware reload failed: %d (keeping existing image)\n",
+			ret);
+	else
+		pr_info("md1_cldma: firmware reloaded from md1rom/dsp/arm7 partitions\n");
 
 	/* Stock md_cd_power_on() BPI setting. */
 	bpi = ioremap(0x1021f600, 0x20);
@@ -2164,6 +3243,7 @@ static int md1_boot_modem(struct md1_cldma *c)
 
 	md1_pll_on(c);
 	md1_set_md_pll();
+	pr_info("md1_cldma: boot: pll/rgu\n");
 
 	rgu = ioremap(MD_RGU_BASE, 0x40);
 	l1rgu = ioremap(L1_RGU_BASE, 0x40);
@@ -2171,14 +3251,318 @@ static int md1_boot_modem(struct md1_cldma *c)
 	if (l1rgu) { writel(L1_WDT_MD_MODE_KEY, l1rgu); iounmap(l1rgu); }
 
 	/* md_cd_let_md_go(): make boot vector take effect. */
+	pr_info("md1_cldma: boot: vector\n");
 	bootvec = ioremap(MD_BOOT_VECTOR_EN, 4);
 	if (!bootvec)
 		return -ENOMEM;
+	/* After a rail power cycle the register may still read 1 from the
+	 * previous boot; the modem needs a 0 -> 1 transition to start. */
+	writel(0, bootvec);
+	wmb();
+	udelay(10);
 	writel(1, bootvec);
+	pr_info("md1_cldma: MD1 boot vector released (now 0x%x)\n",
+		readl(bootvec));
 	iounmap(bootvec);
-	pr_info("md1_cldma: MD1 boot vector released\n");
 	return 0;
 }
+
+/* --- MT6351 modem rail power cycle ---------------------------------- */
+
+#define MT6351_BUCK_VMODEM_CON0		0x0628
+#define MT6351_BUCK_VMODEM_CON2		0x062c
+#define MT6351_BUCK_VMODEM_CON5		0x0632
+#define MT6351_BUCK_VMODEM_CON9		0x063a
+#define MT6351_BUCK_VMD1_CON0		0x063c
+#define MT6351_BUCK_VMD1_CON2		0x0640
+#define MT6351_BUCK_VMD1_CON9		0x064e
+#define MT6351_BUCK_VSRAM_MD_CON0	0x0650
+#define MT6351_BUCK_VSRAM_MD_CON2	0x0654
+#define MT6351_BUCK_VSRAM_MD_CON5	0x065a
+#define MT6351_BUCK_VSRAM_MD_CON9	0x0662
+
+#define MT6351_BUCK_EN			BIT(0)	/* in CON2 */
+#define MT6351_BUCK_VSLEEP		BIT(8)	/* in CON9 */
+#define MT6351_BUCK_VOSEL_ON		0x7f	/* in CON5 */
+#define MT6351_BUCK_VOSEL_CTRL		BIT(1)	/* in CON0 */
+
+/* --- MD1 MTCMOS (SPM) ---------------------------------------------- */
+
+#define MD1_SPM_BASE			0x10006000
+#define MD1_INFRA_BASE			0x10001000
+#define MD1_SPM_POWERON_CONFIG_EN	0x0000
+#define MD1_SPM_PWR_STATUS		0x0180
+#define MD1_SPM_PWR_STATUS_2ND		0x0184
+#define MD1_SPM_MD1_PWR_CON		0x0320
+#define MD1_SPM_MD_EXT_BUCK_ISO		0x0390
+#define MD1_INFRA_TOPAXI_PROTECTEN_1	0x0250
+#define MD1_INFRA_TOPAXI_PROTECTSTA1_1	0x0258
+/* bits 16..21 and 28 (stock MD1_PROT_MASK) */
+#define MD1_PROT_MASK			0x103f0000
+#define MD1_PROT_CHECK_MASK		0x003f0000
+#define MD1_SPM_PROJECT_CODE		0xb16
+
+static int md1_wait_val(void __iomem *reg, u32 mask, u32 val, int ms)
+{
+	int i;
+
+	for (i = 0; i < ms; i++) {
+		if ((readl(reg) & mask) == val)
+			return 0;
+		udelay(1000);
+	}
+	return -ETIMEDOUT;
+}
+
+static int md1_mtcmos_md1(bool on)
+{
+	void __iomem *spm = ioremap(MD1_SPM_BASE, 0x1000);
+	void __iomem *infra = ioremap(MD1_INFRA_BASE, 0x1000);
+	u32 v;
+	int ret = 0;
+
+	if (!spm || !infra) {
+		if (spm)
+			iounmap(spm);
+		if (infra)
+			iounmap(infra);
+		return -ENOMEM;
+	}
+
+	/* SPM register control on. */
+	writel((MD1_SPM_PROJECT_CODE << 16) | 1,
+	       spm + MD1_SPM_POWERON_CONFIG_EN);
+
+	if (!on) {
+		writel(readl(infra + MD1_INFRA_TOPAXI_PROTECTEN_1) |
+		       MD1_PROT_MASK,
+		       infra + MD1_INFRA_TOPAXI_PROTECTEN_1);
+		ret |= md1_wait_val(infra + MD1_INFRA_TOPAXI_PROTECTSTA1_1,
+				    MD1_PROT_CHECK_MASK, MD1_PROT_CHECK_MASK,
+				    20);
+		v = readl(spm + MD1_SPM_MD1_PWR_CON);
+		writel(v | BIT(8), spm + MD1_SPM_MD1_PWR_CON);	/* SRAM PDN */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) | BIT(1),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* ISO */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) | BIT(4),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* CLK_DIS */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(0),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* RST_B */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(2),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* PWR_ON */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(3),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* ON_2ND */
+		ret |= md1_wait_val(spm + MD1_SPM_PWR_STATUS, BIT(0), 0, 20);
+		ret |= md1_wait_val(spm + MD1_SPM_PWR_STATUS_2ND, BIT(0), 0, 20);
+		writel(readl(spm + MD1_SPM_MD_EXT_BUCK_ISO) | BIT(0),
+		       spm + MD1_SPM_MD_EXT_BUCK_ISO);
+	} else {
+		writel(readl(spm + MD1_SPM_MD_EXT_BUCK_ISO) & ~BIT(0),
+		       spm + MD1_SPM_MD_EXT_BUCK_ISO);
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) | BIT(2),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* PWR_ON */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) | BIT(3),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* ON_2ND */
+		ret |= md1_wait_val(spm + MD1_SPM_PWR_STATUS, BIT(0), BIT(0),
+				    20);
+		ret |= md1_wait_val(spm + MD1_SPM_PWR_STATUS_2ND, BIT(0),
+				    BIT(0), 20);
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(4),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* CLK_DIS */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(1),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* ISO */
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) & ~BIT(8),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* SRAM PDN */
+		writel(readl(infra + MD1_INFRA_TOPAXI_PROTECTEN_1) &
+		       ~MD1_PROT_MASK,
+		       infra + MD1_INFRA_TOPAXI_PROTECTEN_1);
+		ret |= md1_wait_val(infra + MD1_INFRA_TOPAXI_PROTECTSTA1_1,
+				    MD1_PROT_CHECK_MASK, 0, 20);
+		writel(readl(spm + MD1_SPM_MD1_PWR_CON) | BIT(0),
+		       spm + MD1_SPM_MD1_PWR_CON);		/* RST_B */
+	}
+
+	pr_info("md1_cldma: mtcmos md1 %s (%d)\n", on ? "on" : "off", ret);
+	iounmap(infra);
+	iounmap(spm);
+	return ret;
+}
+
+static struct regmap *md1_pmic_regmap(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct mt6397_chip *chip;
+	struct regmap *map = NULL;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6351-regulator");
+	if (!np)
+		return NULL;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return NULL;
+	chip = dev_get_drvdata(pdev->dev.parent);
+	if (chip)
+		map = chip->regmap;
+	put_device(&pdev->dev);
+	return map;
+}
+
+static int md1_pmic_modem_power(bool on)
+{
+	struct regmap *map = md1_pmic_regmap();
+	int ret = 0;
+
+	if (!map) {
+		pr_err("md1_cldma: MT6351 regmap not found\n");
+		return -ENODEV;
+	}
+
+	if (!on) {
+		/* Stock md1_pmic_setting_off(): SW mode, then EN=0. */
+		ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON9,
+					  MT6351_BUCK_VSLEEP, 0);
+		ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON2,
+					  MT6351_BUCK_EN, 0);
+		ret |= regmap_update_bits(map, MT6351_BUCK_VMD1_CON9,
+					  MT6351_BUCK_VSLEEP, 0);
+		ret |= regmap_update_bits(map, MT6351_BUCK_VMD1_CON2,
+					  MT6351_BUCK_EN, 0);
+		ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON9,
+					  MT6351_BUCK_VSLEEP, 0);
+		ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON2,
+					  MT6351_BUCK_EN, 0);
+		return ret ? -EIO : 0;
+	}
+
+	/* Stock md1_pmic_setting_on() for the E2 chip. */
+	ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON2,
+				  MT6351_BUCK_EN, MT6351_BUCK_EN);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON9,
+				  MT6351_BUCK_VSLEEP, MT6351_BUCK_VSLEEP);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMD1_CON2,
+				  MT6351_BUCK_EN, MT6351_BUCK_EN);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMD1_CON9,
+				  MT6351_BUCK_VSLEEP, MT6351_BUCK_VSLEEP);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON2,
+				  MT6351_BUCK_EN, MT6351_BUCK_EN);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON9,
+				  MT6351_BUCK_VSLEEP, MT6351_BUCK_VSLEEP);
+
+	ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON5,
+				  MT6351_BUCK_VOSEL_ON, 0x50);	/* 1.1 V */
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON5,
+				  MT6351_BUCK_VOSEL_ON, 0x40);	/* 1.0 V */
+	udelay(300);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VSRAM_MD_CON0,
+				  MT6351_BUCK_VOSEL_CTRL, MT6351_BUCK_VOSEL_CTRL);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMD1_CON0,
+				  MT6351_BUCK_VOSEL_CTRL, MT6351_BUCK_VOSEL_CTRL);
+	ret |= regmap_update_bits(map, MT6351_BUCK_VMODEM_CON0,
+				  MT6351_BUCK_VOSEL_CTRL, MT6351_BUCK_VOSEL_CTRL);
+	return ret ? -EIO : 0;
+}
+
+static ssize_t recover_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct md1_cldma *c = dev_get_drvdata(dev);
+	int ret = 0;
+	int i;
+
+	mutex_lock(&md1_cldma_api_lock);
+	WRITE_ONCE(c->exception, true);
+	if (c->started)
+		md1_cldma_stop_locked(c);
+	mutex_unlock(&md1_cldma_api_lock);
+
+	flush_workqueue(c->wq);
+
+	mutex_lock(&md1_cldma_api_lock);
+	for (i = 0; i < CLDMA_QUEUE_NUM; i++) {
+		md1_ring_free(c, &c->tx[i], true);
+		md1_ring_free(c, &c->rx[i], false);
+	}
+	for (i = 0; i < CLDMA_QUEUE_NUM; i++) {
+		ret = md1_ring_alloc(c, &c->tx[i], true, i);
+		if (ret)
+			break;
+		ret = md1_ring_alloc(c, &c->rx[i], false, i);
+		if (ret)
+			break;
+	}
+	memset(c->seq_out, 0, sizeof(c->seq_out));
+
+	if (!ret) {
+		md1_clkbuf_set(false);
+		md1_mtcmos_md1(false);
+		ret = md1_pmic_modem_power(false);
+	}
+	if (!ret) {
+		msleep(100);
+		ret = md1_pmic_modem_power(true);
+	}
+	if (!ret) {
+		msleep(20);
+		md1_mtcmos_md1(true);
+		md1_clkbuf_set(true);
+		WRITE_ONCE(c->exception, false);
+		ret = md1_cldma_start_locked(c);
+		if (!ret)
+			ret = md1_boot_modem(c);
+	}
+	mutex_unlock(&md1_cldma_api_lock);
+
+	pr_info("md1_cldma: modem recover %s (%d)\n",
+		ret ? "failed" : "done", ret);
+	return ret ? ret : count;
+}
+
+/* Live view of MT6351 TOP_RST_MISC (vendor reg 0x02b6): bit 8 HOMEKEY_RST_EN,
+ * bit 9 PWRKEY_RST_EN, bit 10 PWRRST_TMR_DIS, bits 12..13 PWRKEY_RST_TD
+ * (0=8s 1=11s 2=14s 3=5s).  The mt6755-keys driver programs it at probe;
+ * mtk-pmic-keys later overwrites it unless the DT keys node opts in, so
+ * this attribute lets us see the live value and retry the setting. */
+
+static ssize_t rst_misc_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct regmap *map = md1_pmic_regmap();
+	unsigned int v = 0;
+	int ret;
+
+	if (!map)
+		return -ENODEV;
+	ret = regmap_read(map, MT6351_TOP_RST_MISC, &v);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf,
+		"TOP_RST_MISC=0x%04x home_en=%u pwr_en=%u tmr_dis=%u td=%u\n",
+		v, (v >> 8) & 1, (v >> 9) & 1, (v >> 10) & 1, (v >> 12) & 3);
+}
+
+static ssize_t rst_misc_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct regmap *map = md1_pmic_regmap();
+	unsigned int v;
+	int ret;
+
+	if (!map)
+		return -ENODEV;
+	ret = kstrtouint(buf, 0, &v);
+	if (ret)
+		return ret;
+	ret = regmap_write(map, MT6351_TOP_RST_MISC, v);
+	if (ret)
+		return ret;
+	pr_info("md1_cldma: TOP_RST_MISC set to 0x%04x\n", v);
+	return count;
+}
+
+static struct device_attribute rst_misc_attr =
+	__ATTR(rst_misc, 0644, rst_misc_show, rst_misc_store);
 
 static ssize_t info_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -2219,6 +3603,12 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 			    readl(ap_pdn + CLDMA_AP_CLDMA_VERSION),
 			    readl(ap_pdn + CLDMA_AP_L2TISAR0),
 			    readl(ap_pdn + CLDMA_AP_L2RISAR0));
+	len += sysfs_emit_at(buf, len,
+			    "MISC: L3TISAR0=0x%08x L3RISAR0=0x%08x L3TIMR0=0x%08x L3RIMR0=0x%08x\n",
+			    readl(ap_pdn + CLDMA_AP_L3TISAR0),
+			    readl(ap_pdn + CLDMA_AP_L3RISAR0),
+			    readl(ap_pdn + CLDMA_AP_L3TIMR0),
+			    readl(ap_pdn + CLDMA_AP_L3RIMR0));
 	len += sysfs_emit_at(buf, len, "MISC: chnl_idle=0x%08x ip_busy=0x%08x\n",
 			    readl(ap_pdn + CLDMA_AP_CHNL_IDLE),
 			    readl(ap_pdn + CLDMA_AP_CLDMA_IP_BUSY));
@@ -2365,6 +3755,30 @@ static struct device_attribute info_attr = __ATTR_RO(info);
 static struct device_attribute regs_attr = __ATTR_RO(regs);
 static struct device_attribute ring_attr = __ATTR_RO(ring);
 static struct device_attribute gpd_attr = __ATTR_RO(gpd);
+static ssize_t irq_silence_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct md1_cldma *c = dev_get_drvdata(dev);
+	void __iomem *pdn = c->win[W_PDN_AP];
+	void __iomem *ao = c->win[W_AO_AP];
+	u32 t = readl(pdn + CLDMA_AP_L2TISAR0);
+	u32 r = readl(pdn + CLDMA_AP_L2RISAR0);
+	u32 l3t = readl(pdn + CLDMA_AP_L3TISAR0);
+	u32 l3r = readl(pdn + CLDMA_AP_L3RISAR0);
+
+	writel(0xffffffff, pdn + CLDMA_AP_L2TIMSR0);
+	writel(0xffffffff, ao + CLDMA_AP_L2RIMSR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2TISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2RISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L3TISAR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L3RISAR0);
+	pr_info("md1_cldma: CLDMA IRQ silenced (L2 %08x/%08x L3 %08x/%08x)\n",
+		t, r, l3t, l3r);
+	return count;
+}
+
+static struct device_attribute irq_silence_attr = __ATTR_WO(irq_silence);
 static struct device_attribute start_attr = __ATTR_WO(start);
 static struct device_attribute stop_attr = __ATTR_WO(stop);
 static struct device_attribute tx_test_attr = __ATTR_WO(tx_test);
@@ -2437,16 +3851,22 @@ static struct device_attribute query_attr = __ATTR_RO(query);
 static struct device_attribute resend_attr = __ATTR_WO(resend);
 
 static struct device_attribute boot_attr = __ATTR_WO(boot);
+static struct device_attribute recover_attr = __ATTR_WO(recover);
+static struct device_attribute sim_ldo_attr = __ATTR_WO(sim_ldo);
 
 static struct attribute *md1_cldma_attrs[] = {
 	&info_attr.attr,
 	&regs_attr.attr,
 	&ring_attr.attr,
 	&gpd_attr.attr,
+	&irq_silence_attr.attr,
 	&start_attr.attr,
 	&stop_attr.attr,
 	&tx_test_attr.attr,
 	&boot_attr.attr,
+	&recover_attr.attr,
+	&sim_ldo_attr.attr,
+	&rst_misc_attr.attr,
 	&query_attr.attr,
 	&resend_attr.attr,
 	&poll_attr.attr,
@@ -2561,6 +3981,41 @@ static int md1_cldma_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, c);
 	md1_cldma_ctrl = c;
+	/* Pre-map the shared memory so the CCIF ISR can read the sequence
+	 * error status without calling vmalloc from interrupt context.
+	 * The whole exception region is mapped: the panic path saves it. */
+	c->smem = memremap(MD1_SMEM_BASE, MD1_SMEM_EXC_SIZE, MEMREMAP_WB);
+	if (!c->smem) {
+		dev_warn(&pdev->dev, "cannot map shared memory for ISR\n");
+	} else if (!memcmp(c->smem, "CCCIEDBG", 8)) {
+		char file[65], shortf[33];
+
+		memcpy(file, (u8 *)c->smem + 0xa40, 64);
+		file[64] = 0;
+		memcpy(shortf, (u8 *)c->smem + 0xb40, 32);
+		shortf[32] = 0;
+		dev_err(&pdev->dev,
+			"previous MD assert: %s (%s)\n", file, shortf);
+	}
+
+	{
+		phys_addr_t base = md1_image_base();
+		size_t size = md1_image_size();
+
+		if (base && size > 0x8000) {
+			char magic[9] = {};
+
+			c->crash = ioremap(base + size - 0x4000, 0x4000);
+			if (c->crash) {
+				memcpy_fromio(magic, c->crash, 8);
+				magic[8] = 0;
+				dev_info(&pdev->dev,
+					 "crash log at 0x%llx magic=%s\n",
+					 (unsigned long long)(base + size - 0x4000),
+					 magic);
+			}
+		}
+	}
 	ret = device_add_groups(&pdev->dev, md1_cldma_groups);
 	if (ret)
 		goto err_wq;
@@ -2600,10 +4055,19 @@ static int md1_cldma_remove(struct platform_device *pdev)
 		md1_ring_free(c, &c->tx[i], true);
 		md1_ring_free(c, &c->rx[i], false);
 	}
+	for (i = 0; i < MD1_FS_REASM_PORTS; i++) {
+		kfree(md1_fs_reasm[i].buf);
+		md1_fs_reasm[i].buf = NULL;
+		md1_fs_reasm[i].len = 0;
+	}
 	if (c->wq)
 		destroy_workqueue(c->wq);
 	if (c->pool)
 		dma_pool_destroy(c->pool);
+	if (c->smem)
+		memunmap(c->smem);
+	if (c->crash)
+		iounmap(c->crash);
 	return 0;
 }
 
