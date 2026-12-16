@@ -22,6 +22,7 @@ extern int md1_cldma_register_rx(unsigned int queue,
 				 void (*cb)(struct sk_buff *skb, void *priv),
 				 void *priv);
 extern void md1_cldma_unregister_rx(unsigned int queue);
+extern u32 md1_cldma_seq_word(unsigned int ch);
 
 #define MD1_CCMNI_MTU		1500
 #define MD1_CCCI_HDR_LEN	16
@@ -44,28 +45,29 @@ static const struct md1_ccmni_desc md1_ccmni_desc[MD1_CCMNI_NUM] = {
 struct md1_ccmni {
 	struct net_device *dev;
 	const struct md1_ccmni_desc *desc;
-	u32 tx_seq;
 };
 
 static netdev_tx_t md1_ccmni_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct md1_ccmni *cn = netdev_priv(dev);
 	u32 *h;
-	u32 seq;
+	unsigned int queue = cn->desc->txq;
+	unsigned int ch = cn->desc->tx_ch;
 
 	if (skb->len > MD1_CCMNI_MTU)
 		goto drop;
 	if (skb_cow_head(skb, MD1_CCCI_HDR_LEN))
 		goto drop;
 
-	seq = cn->tx_seq++;
+	/* Keep TCP ACKs on the normal data queue.  The stock DL ACK
+	 * channel 64/q4 did not make it through on this modem. */
 	h = (u32 *)skb_push(skb, MD1_CCCI_HDR_LEN);
 	h[0] = 0;
 	h[1] = skb->len;
-	h[2] = cn->desc->tx_ch | ((seq & 0x7fff) << 16) | 0x80000000u;
-	h[3] = seq;
+	h[2] = md1_cldma_seq_word(ch);
+	h[3] = 0;
 
-	if (md1_cldma_send_skb(cn->desc->txq, skb, 0))
+	if (md1_cldma_send_skb(queue, skb, 0))
 		goto drop_count;
 
 	dev->stats.tx_packets++;
@@ -88,28 +90,31 @@ static void md1_ccmni_rx(struct sk_buff *skb, void *priv)
 	u32 *w = (u32 *)skb->data;
 	struct ethhdr *eth;
 	u8 ver;
+	u8 *ehdr;
 
 	if (skb->len < MD1_CCCI_HDR_LEN + 20)
-		goto drop;
+		goto drop_short;
 	if ((w[2] & 0xffff) != cn->desc->rx_ch)
-		goto drop;
+		goto drop_ch;
 
 	skb_pull(skb, MD1_CCCI_HDR_LEN);
 	ver = skb->data[0] >> 4;
 	if (ver != 4 && ver != 6)
-		goto drop;
+		goto drop_ver;
 
 	if (skb_headroom(skb) < ETH_HLEN &&
 	    pskb_expand_head(skb, ETH_HLEN, 0, GFP_ATOMIC))
 		goto drop;
 
-	skb_push(skb, ETH_HLEN);
-	eth = (struct ethhdr *)skb->data;
+	/* Like port_net.c/ccmni.c: keep skb->data on the IP header and
+	 * only build the fake Ethernet header in the headroom. */
+	ehdr = skb->data - ETH_HLEN;
+	eth = (struct ethhdr *)ehdr;
 	memset(eth, 0, ETH_HLEN);
 	memcpy(eth->h_dest, dev->dev_addr, ETH_ALEN);
 	eth->h_proto = htons(ver == 6 ? ETH_P_IPV6 : ETH_P_IP);
 
-	skb_set_mac_header(skb, 0);
+	skb_set_mac_header(skb, -ETH_HLEN);
 	skb->dev = dev;
 	skb->protocol = eth->h_proto;
 	skb->ip_summed = CHECKSUM_NONE;
@@ -118,6 +123,21 @@ static void md1_ccmni_rx(struct sk_buff *skb, void *priv)
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += skb->len;
 	return;
+drop_short:
+	dev->stats.rx_dropped++;
+	pr_info_ratelimited("md1_ccmni: %s rx short len=%u\n",
+			    dev->name, skb->len);
+	goto drop;
+drop_ch:
+	dev->stats.rx_dropped++;
+	pr_info_ratelimited("md1_ccmni: %s rx bad ch=0x%x want=%u len=%u\n",
+			    dev->name, w[2] & 0xffff, cn->desc->rx_ch,
+			    skb->len);
+	goto drop;
+drop_ver:
+	dev->stats.rx_dropped++;
+	pr_info_ratelimited("md1_ccmni: %s rx bad ip ver=%u len=%u\n",
+			    dev->name, ver, skb->len);
 drop:
 	dev_kfree_skb(skb);
 }

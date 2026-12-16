@@ -50,6 +50,21 @@
 #define PMIC_VSRAM_MD_VOSEL_ON	0x065a
 #define PMIC_VSRAM_MD_VSLEEP_EN	0x0662
 
+/* Stock PMIC setup leaves the RF PA buck (VPA) enabled.  Its analog/DVS/
+ * over-current trims are programmed before VPA_CON2 enables the rail.
+ * Without this the modem can decode cells and run PRACH in firmware, but
+ * the PA has no supply so nothing reaches the base station (RACH timeout
+ * and GSM attach failure). */
+#define PMIC_VPA_ANA_CON1	0x04dc
+#define PMIC_VPA_ANA_CON3	0x04e0
+#define PMIC_VPA_ANA_CON4	0x04e2
+#define PMIC_BUCK_DLC_VPA_CON1	0x0410
+#define PMIC_BUCK_DVS_VPA_CON0	0x0414
+#define PMIC_BUCK_OC_CON2	0x0422
+#define PMIC_BUCK_OC_VPA_CON0	0x0436
+#define PMIC_BUCK_VPA_CON2	0x0690
+#define PMIC_BUCK_VPA_CON3	0x0692
+
 /* MD boot status registers (read-only diagnostics). */
 #define MD1_CFG_BOOT_STATS0	0x20000070
 #define MD1_CFG_BOOT_STATS1	0x20000074
@@ -436,6 +451,12 @@ int md1_image_reload(void)
 }
 EXPORT_SYMBOL_GPL(md1_image_reload);
 
+size_t md1_image_payload_size(void)
+{
+	return md1_images[0].valid ? md1_images[0].md_img_size : 0;
+}
+EXPORT_SYMBOL_GPL(md1_image_payload_size);
+
 phys_addr_t md1_image_base(void)
 {
 	return md1_loader.base;
@@ -462,6 +483,35 @@ static int pmic_set(u16 adr, u16 mask, int shift, u16 val)
 		pr_err("md1_image: PMIC 0x%04x write failed (%d)\n", adr, ret);
 	return ret;
 }
+
+int md1_image_vpa_enable(void)
+{
+	static const u16 vpa_init[][2] = {
+		{ PMIC_BUCK_DLC_VPA_CON1, 0x0801 },
+		{ PMIC_BUCK_DVS_VPA_CON0, 0xf031 },
+		{ PMIC_BUCK_OC_CON2, 0x0080 },
+		{ PMIC_BUCK_OC_VPA_CON0, 0x0002 },
+		{ PMIC_VPA_ANA_CON1, 0x4023 },
+		{ PMIC_VPA_ANA_CON3, 0x1e08 },
+		{ PMIC_VPA_ANA_CON4, 0x8800 },
+		{ PMIC_BUCK_VPA_CON3, 0x0808 },
+	};
+	u16 v = 0;
+	int i, ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(vpa_init); i++) {
+		ret = mt6755_pmic_write(vpa_init[i][0], vpa_init[i][1]);
+		if (ret)
+			break;
+	}
+	if (!ret)
+		ret = mt6755_pmic_write(PMIC_BUCK_VPA_CON2, 0x3021);
+	mt6755_pmic_read(PMIC_BUCK_VPA_CON2, &v);
+	pr_info("md1_image: VPA enable %s (CON2=0x%04x, ret=%d)\n",
+		ret || !(v & BIT(0)) ? "FAILED" : "ok", v, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(md1_image_vpa_enable);
 
 static int md1_pmic_on(void)
 {
@@ -493,8 +543,10 @@ static int md1_pmic_on(void)
 	ret = pmic_set(PMIC_VSRAM_MD_VOSEL_CTRL, 0x1, 1, 1);
 	ret |= pmic_set(PMIC_VMD1_VOSEL_CTRL, 0x1, 1, 1);
 	ret |= pmic_set(PMIC_VMODEM_VOSEL_CTRL, 0x1, 1, 1);
+	if (ret)
+		return -EIO;
 
-	return ret ? -EIO : 0;
+	return md1_image_vpa_enable();
 }
 
 static int md1_pmic_off(void)
