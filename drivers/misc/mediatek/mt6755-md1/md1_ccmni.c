@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <linux/workqueue.h>
 
 extern int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 			      unsigned long timeout);
@@ -27,6 +28,7 @@ extern u32 md1_cldma_seq_word(unsigned int ch);
 #define MD1_CCMNI_MTU		1500
 #define MD1_CCCI_HDR_LEN	16
 #define MD1_CCMNI_NUM		3
+#define MD1_CCMNI_TXQ_MAX	1024
 
 struct md1_ccmni_desc {
 	const char *name;
@@ -45,41 +47,73 @@ static const struct md1_ccmni_desc md1_ccmni_desc[MD1_CCMNI_NUM] = {
 struct md1_ccmni {
 	struct net_device *dev;
 	const struct md1_ccmni_desc *desc;
+	struct sk_buff_head txq;
+	struct work_struct tx_work;
 };
+
+/* ndo_start_xmit may run in softirq/RCU context (e.g. a TCP ACK generated
+ * while netif_rx() drains the RX backlog).  md1_cldma_send_skb() takes the
+ * sleeping CLDMA api mutex, so encapsulate and transmit from process
+ * context through this per-device workqueue. */
+static void md1_ccmni_tx_work(struct work_struct *work)
+{
+	struct md1_ccmni *cn = container_of(work, struct md1_ccmni, tx_work);
+	struct net_device *dev = cn->dev;
+	unsigned int queue = cn->desc->txq;
+	unsigned int ch = cn->desc->tx_ch;
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&cn->txq)) != NULL) {
+		unsigned int len = skb->len;
+		u32 *h;
+
+		if (len > MD1_CCMNI_MTU)
+			goto drop;
+		if (skb_cow_head(skb, MD1_CCCI_HDR_LEN))
+			goto drop;
+
+		/* Keep TCP ACKs on the normal data queue.  The stock DL ACK
+		 * channel 64/q4 did not make it through on this modem. */
+		h = (u32 *)skb_push(skb, MD1_CCCI_HDR_LEN);
+		h[0] = 0;
+		h[1] = skb->len;
+		h[2] = md1_cldma_seq_word(ch);
+		h[3] = 0;
+
+		if (md1_cldma_send_skb(queue, skb, 0)) {
+			dev->stats.tx_dropped++;
+			continue;
+		}
+		dev->stats.tx_packets++;
+		dev->stats.tx_bytes += len;
+		continue;
+drop:
+		dev_kfree_skb(skb);
+		dev->stats.tx_dropped++;
+	}
+}
 
 static netdev_tx_t md1_ccmni_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct md1_ccmni *cn = netdev_priv(dev);
-	u32 *h;
-	unsigned int queue = cn->desc->txq;
-	unsigned int ch = cn->desc->tx_ch;
+	unsigned long flags;
 
-	if (skb->len > MD1_CCMNI_MTU)
-		goto drop;
-	if (skb_cow_head(skb, MD1_CCCI_HDR_LEN))
-		goto drop;
+	if (skb->len > MD1_CCMNI_MTU) {
+		dev_kfree_skb(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
 
-	/* Keep TCP ACKs on the normal data queue.  The stock DL ACK
-	 * channel 64/q4 did not make it through on this modem. */
-	h = (u32 *)skb_push(skb, MD1_CCCI_HDR_LEN);
-	h[0] = 0;
-	h[1] = skb->len;
-	h[2] = md1_cldma_seq_word(ch);
-	h[3] = 0;
-
-	if (md1_cldma_send_skb(queue, skb, 0))
-		goto drop_count;
-
-	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += skb->len - MD1_CCCI_HDR_LEN;
-	return NETDEV_TX_OK;
-
-drop_count:
-	dev->stats.tx_dropped++;
-	return NETDEV_TX_OK;
-drop:
-	dev_kfree_skb(skb);
-	dev->stats.tx_dropped++;
+	spin_lock_irqsave(&cn->txq.lock, flags);
+	if (cn->txq.qlen >= MD1_CCMNI_TXQ_MAX) {
+		spin_unlock_irqrestore(&cn->txq.lock, flags);
+		dev_kfree_skb_any(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	__skb_queue_tail(&cn->txq, skb);
+	spin_unlock_irqrestore(&cn->txq.lock, flags);
+	schedule_work(&cn->tx_work);
 	return NETDEV_TX_OK;
 }
 
@@ -158,8 +192,13 @@ static void md1_ccmni_free(int n)
 		if (!dev)
 			continue;
 		unregister_netdev(dev);
-		md1_cldma_unregister_rx(
-			((struct md1_ccmni *)netdev_priv(dev))->desc->rxq);
+		{
+			struct md1_ccmni *cn = netdev_priv(dev);
+
+			cancel_work_sync(&cn->tx_work);
+			skb_queue_purge(&cn->txq);
+			md1_cldma_unregister_rx(cn->desc->rxq);
+		}
 		free_netdev(dev);
 		md1_ccmni_devs[i] = NULL;
 	}
@@ -183,6 +222,8 @@ static int __init md1_ccmni_init(void)
 		cn = netdev_priv(dev);
 		cn->dev = dev;
 		cn->desc = d;
+		skb_queue_head_init(&cn->txq);
+		INIT_WORK(&cn->tx_work, md1_ccmni_tx_work);
 
 		strscpy(dev->name, d->name, IFNAMSIZ);
 		dev->header_ops = NULL;
