@@ -90,6 +90,17 @@ static const struct regulator_ops mt6351_ldo_ops = {
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
 };
 
+/* No debug sleeps: haptic playback toggles this rail in the hot path. */
+static const struct regulator_ops mt6351_vibr_ops = {
+	.enable = regulator_enable_regmap,
+	.disable = regulator_disable_regmap,
+	.is_enabled = regulator_is_enabled_regmap,
+	.list_voltage = regulator_list_voltage_table,
+	.map_voltage = regulator_map_voltage_iterate,
+	.get_voltage_sel = regulator_get_voltage_sel_regmap,
+	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+};
+
 #define MT6351_LDO_DESC(_name, _of, _en_reg, _vsel_reg, _table)		\
 {									\
 	.name = _name,							\
@@ -117,6 +128,28 @@ static const struct regulator_desc mt6351_ldo_descs[] = {
 			mt6351_vgp3_voltages),
 	MT6351_LDO_DESC("vmch", "ldo_vmch", 0x0a2e, 0x0ace,
 			mt6351_vmch_voltages),
+};
+
+/* Vibrator motor supply (LDO_VIBR).  Stock DTS: ldo_vibr, 1.2-3.3 V,
+ * RG_VIBR_VOSEL in VIBR_ANA_CON0, enable bit 1 of LDO_VIBR_CON0.  The
+ * stock vibrator driver always runs it at 3.3 V. */
+static const int mt6351_vibr_voltages[] = {
+	1200000, 1300000, 1500000, 1800000, 2000000, 2800000, 3000000, 3300000,
+};
+
+static const struct regulator_desc mt6351_vibr_desc = {
+	.name = "vibr",
+	.of_match = "ldo_vibr",
+	.ops = &mt6351_vibr_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = ARRAY_SIZE(mt6351_vibr_voltages),
+	.volt_table = mt6351_vibr_voltages,
+	.enable_reg = 0x0a3a,
+	.enable_mask = BIT(1),
+	.enable_time = 44,
+	.vsel_reg = 0x0ae6,
+	.vsel_mask = GENMASK(10, 8),
 };
 
 /* microSD I/O rail (msdc1 vqmmc).  VMC is variable so the MMC core can
@@ -207,6 +240,11 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 				     "failed to register vmc\n");
+
+	rdev = devm_regulator_register(&pdev->dev, &mt6351_vibr_desc, &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+				     "failed to register vibr\n");
 
 	for (i = 0; i < ARRAY_SIZE(mt6351_ldo_descs); i++) {
 		rdev = devm_regulator_register(&pdev->dev,

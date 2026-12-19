@@ -10,12 +10,15 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/gpio/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/platform_data/spi-mt65xx.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
+#include <linux/regmap.h>
 #include <linux/spi/spi.h>
 #include <linux/spi/spi-mem.h>
 #include <linux/dma-mapping.h>
@@ -202,6 +205,22 @@ static const struct mtk_spi_compatible mt8173_compat = {
 	.must_tx = true,
 };
 
+/*
+ * MT6755 SPI0 (Meizu M5 Note): same register layout as MT8173.  The clock
+ * gate is already prepared by the bootloader; we only need to ungate
+ * INFRA_SPI0 in infracfg (CLR register 0x8c bit 1; the SET register 0x88
+ * gates it off), so no CCF provider is required.
+ *
+ * NOTE: AP access to SPI0 is additionally blocked by DEVAPC: ATF sets the
+ * D0_APC permission of module 72 (SPI0) to SEC_RW_ONLY.  Until the ATF
+ * table entry is changed (or SPI is bit-banged via spi-gpio), every AP
+ * access raises a DEVAPC violation and reads back zero.
+ */
+static const struct mtk_spi_compatible mt6755_compat = {
+	.need_pad_sel = true,
+	.must_tx = true,
+};
+
 static const struct mtk_spi_compatible mt8183_compat = {
 	.need_pad_sel = true,
 	.must_tx = true,
@@ -240,6 +259,9 @@ static const struct of_device_id mtk_spi_of_match[] = {
 	},
 	{ .compatible = "mediatek,mt6765-spi",
 		.data = (void *)&mt6765_compat,
+	},
+	{ .compatible = "mediatek,mt6755-spi",
+		.data = (void *)&mt6755_compat,
 	},
 	{ .compatible = "mediatek,mt7622-spi",
 		.data = (void *)&mt7622_compat,
@@ -1193,45 +1215,71 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	else
 		dma_set_max_seg_size(dev, SZ_256K);
 
-	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
-	if (IS_ERR(mdata->parent_clk))
-		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
-				     "failed to get parent-clk\n");
+	if (mdata->dev_comp == &mt6755_compat) {
+		struct regmap *infracfg;
+		u32 freq;
 
-	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
-	if (IS_ERR(mdata->sel_clk))
-		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
+		if (device_property_read_u32(dev, "clock-frequency", &freq))
+			freq = 109000000;
+		mdata->spi_clk_hz = freq;
 
-	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
-	if (IS_ERR(mdata->spi_clk))
-		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "failed to get spi-clk\n");
-
-	mdata->spi_hclk = devm_clk_get_optional(dev, "hclk");
-	if (IS_ERR(mdata->spi_hclk))
-		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk), "failed to get hclk\n");
-
-	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
-
-	ret = clk_prepare_enable(mdata->spi_hclk);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "failed to enable hclk\n");
-
-	ret = clk_prepare_enable(mdata->spi_clk);
-	if (ret < 0) {
-		clk_disable_unprepare(mdata->spi_hclk);
-		return dev_err_probe(dev, ret, "failed to enable spi_clk\n");
-	}
-
-	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
-
-	if (mdata->dev_comp->no_need_unprepare) {
-		clk_disable(mdata->spi_clk);
-		clk_disable(mdata->spi_hclk);
+		infracfg = syscon_regmap_lookup_by_phandle(dev->of_node,
+							   "mediatek,infracfg");
+		if (IS_ERR(infracfg))
+			return dev_err_probe(dev, PTR_ERR(infracfg),
+					     "failed to get infracfg\n");
+		/* INFRA_SPI0 gate: write 1 to infracfg + 0x8c (CLR), bit 1. */
+		ret = regmap_update_bits(infracfg, 0x8c, BIT(1), BIT(1));
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to enable SPI0 clock\n");
 	} else {
-		clk_disable_unprepare(mdata->spi_clk);
-		clk_disable_unprepare(mdata->spi_hclk);
+		mdata->parent_clk = devm_clk_get(dev, "parent-clk");
+		if (IS_ERR(mdata->parent_clk))
+			return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
+					     "failed to get parent-clk\n");
+
+		mdata->sel_clk = devm_clk_get(dev, "sel-clk");
+		if (IS_ERR(mdata->sel_clk))
+			return dev_err_probe(dev, PTR_ERR(mdata->sel_clk),
+					     "failed to get sel-clk\n");
+
+		mdata->spi_clk = devm_clk_get(dev, "spi-clk");
+		if (IS_ERR(mdata->spi_clk))
+			return dev_err_probe(dev, PTR_ERR(mdata->spi_clk),
+					     "failed to get spi-clk\n");
+
+		mdata->spi_hclk = devm_clk_get_optional(dev, "hclk");
+		if (IS_ERR(mdata->spi_hclk))
+			return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk),
+					     "failed to get hclk\n");
+
+		ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to clk_set_parent\n");
+
+		ret = clk_prepare_enable(mdata->spi_hclk);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to enable hclk\n");
+
+		ret = clk_prepare_enable(mdata->spi_clk);
+		if (ret < 0) {
+			clk_disable_unprepare(mdata->spi_hclk);
+			return dev_err_probe(dev, ret,
+					     "failed to enable spi_clk\n");
+		}
+
+		mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
+
+		if (mdata->dev_comp->no_need_unprepare) {
+			clk_disable(mdata->spi_clk);
+			clk_disable(mdata->spi_hclk);
+		} else {
+			clk_disable_unprepare(mdata->spi_clk);
+			clk_disable_unprepare(mdata->spi_hclk);
+		}
 	}
 
 	if (mdata->dev_comp->need_pad_sel) {
@@ -1311,7 +1359,7 @@ static int mtk_spi_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	if (!pm_runtime_suspended(dev)) {
+	if (!pm_runtime_suspended(dev) && mdata->spi_clk) {
 		clk_disable_unprepare(mdata->spi_clk);
 		clk_disable_unprepare(mdata->spi_hclk);
 	}
@@ -1325,7 +1373,7 @@ static int mtk_spi_resume(struct device *dev)
 	struct spi_master *master = dev_get_drvdata(dev);
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
 
-	if (!pm_runtime_suspended(dev)) {
+	if (!pm_runtime_suspended(dev) && mdata->spi_clk) {
 		ret = clk_prepare_enable(mdata->spi_clk);
 		if (ret < 0) {
 			dev_err(dev, "failed to enable spi_clk (%d)\n", ret);
@@ -1356,6 +1404,9 @@ static int mtk_spi_runtime_suspend(struct device *dev)
 	struct spi_master *master = dev_get_drvdata(dev);
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
 
+	if (!mdata->spi_clk)
+		return 0;
+
 	if (mdata->dev_comp->no_need_unprepare) {
 		clk_disable(mdata->spi_clk);
 		clk_disable(mdata->spi_hclk);
@@ -1372,6 +1423,9 @@ static int mtk_spi_runtime_resume(struct device *dev)
 	struct spi_master *master = dev_get_drvdata(dev);
 	struct mtk_spi *mdata = spi_master_get_devdata(master);
 	int ret;
+
+	if (!mdata->spi_clk)
+		return 0;
 
 	if (mdata->dev_comp->no_need_unprepare) {
 		ret = clk_enable(mdata->spi_clk);

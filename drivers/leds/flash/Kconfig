@@ -118,4 +118,13 @@ config LEDS_SGM3140
 	  This option enables support for the SGM3140 500mA Buck/Boost Charge
 	  Pump LED Driver.
 
+config LEDS_SY7806
+	tristate "Silergy SY7806 flash/torch LED support"
+	depends on I2C && OF
+	depends on GPIOLIB || COMPILE_TEST
+	depends on V4L2_FLASH_LED_CLASS || !V4L2_FLASH_LED_CLASS
+	help
+	  This option enables support for the Silergy SY7806 dual LED
+	  flash/torch driver using the LED flash class.
+
 endif # LEDS_CLASS_FLASH

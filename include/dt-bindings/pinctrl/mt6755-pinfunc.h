@@ -9,6 +9,9 @@
 
 #include <dt-bindings/pinctrl/mt65xx.h>
 
+/* GPIO function (mode 0) for pins used as plain GPIO/EINT. */
+#define PINMUX_GPIO11__FUNC_GPIO       (MTK_PIN_NO(11) | 0)
+
 #define PINMUX_GPIO30__FUNC_MSDC1_CLK  (MTK_PIN_NO(30) | 1)
 #define PINMUX_GPIO31__FUNC_MSDC1_DAT3 (MTK_PIN_NO(31) | 1)
 #define PINMUX_GPIO32__FUNC_MSDC1_CMD  (MTK_PIN_NO(32) | 1)

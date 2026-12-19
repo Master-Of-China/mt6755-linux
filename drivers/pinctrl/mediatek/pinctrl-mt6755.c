@@ -4,7 +4,8 @@
  *
  * Only what the touch panel needs: mode, direction, input and output
  * registers of the GPIO block at 0x10005000, plus the EINT block at
- * 0x1000b000. No pull, drive or iocfg support yet.
+ * 0x1000b000. Pull configuration is supported for MSDC1 (IOCFG_0 combo
+ * fields) and GPIO11 (hall sensor, PULLEN/PULLSEL bits in IOCFG_0).
  *
  * Register layout read from the stock 3.18 kernel (mt_set_gpio_*_base,
  * mt_eint_*):
@@ -114,13 +115,46 @@ static const u8 mt6755_msdc1_pupd_shift[] = {
 	[35] = 12,	/* DAT1 */
 };
 
-static int mt6755_msdc1_bias_set_combo(struct mtk_pinctrl *hw,
-				       const struct mtk_pin_desc *desc,
-				       u32 pullup, u32 arg)
+/*
+ * GPIO11 (EINT11, hall sensor) uses the generic IOCFG_0 PULLEN/PULLSEL
+ * registers: PULLEN at +0x060 bit 5, PULLSEL at +0x080 bit 5.
+ * PULLEN enables the selected resistor, PULLSEL=1 selects pull-up and
+ * PULLSEL=0 selects pull-down (mt_set_gpio_pull_*_base in stock).
+ */
+#define MT6755_IOCFG_GPIO11_PIN		11
+#define MT6755_IOCFG_GPIO11_PULLEN	0x060
+#define MT6755_IOCFG_GPIO11_PULLSEL	0x080
+#define MT6755_IOCFG_GPIO11_PULL_SHIFT	5
+
+static int mt6755_bias_set_combo(struct mtk_pinctrl *hw,
+				 const struct mtk_pin_desc *desc,
+				 u32 pullup, u32 arg)
 {
 	void __iomem *reg = hw->base[1] + MT6755_IOCFG_MSDC1_PUPD;
 	unsigned int pin = desc->number;
 	u32 shift, val, tmp;
+
+	if (pin == MT6755_IOCFG_GPIO11_PIN) {
+		void __iomem *pullen = hw->base[1] + MT6755_IOCFG_GPIO11_PULLEN;
+		void __iomem *pullsel = hw->base[1] + MT6755_IOCFG_GPIO11_PULLSEL;
+		u32 bit = BIT(MT6755_IOCFG_GPIO11_PULL_SHIFT);
+
+		tmp = readl(pullen);
+		if (!pullup && arg == MTK_DISABLE) {
+			writel(tmp & ~bit, pullen);
+			tmp = readl(pullsel);
+			writel(tmp & ~bit, pullsel);
+			return 0;
+		}
+
+		writel(tmp | bit, pullen);
+		tmp = readl(pullsel);
+		if (pullup)
+			writel(tmp | bit, pullsel);
+		else
+			writel(tmp & ~bit, pullsel);
+		return 0;
+	}
 
 	if (pin < MT6755_IOCFG_MSDC1_PIN_FIRST ||
 	    pin > MT6755_IOCFG_MSDC1_PIN_LAST)
@@ -141,13 +175,31 @@ static int mt6755_msdc1_bias_set_combo(struct mtk_pinctrl *hw,
 	return 0;
 }
 
-static int mt6755_msdc1_bias_get_combo(struct mtk_pinctrl *hw,
-				       const struct mtk_pin_desc *desc,
-				       u32 *pullup, u32 *arg)
+static int mt6755_bias_get_combo(struct mtk_pinctrl *hw,
+				 const struct mtk_pin_desc *desc,
+				 u32 *pullup, u32 *arg)
 {
 	void __iomem *reg = hw->base[1] + MT6755_IOCFG_MSDC1_PUPD;
 	unsigned int pin = desc->number;
 	u32 val;
+
+	if (pin == MT6755_IOCFG_GPIO11_PIN) {
+		void __iomem *pullen = hw->base[1] + MT6755_IOCFG_GPIO11_PULLEN;
+		void __iomem *pullsel = hw->base[1] + MT6755_IOCFG_GPIO11_PULLSEL;
+		u32 bit = BIT(MT6755_IOCFG_GPIO11_PULL_SHIFT);
+
+		if (!(readl(pullen) & bit)) {
+			*pullup = 0;
+			*arg = MTK_DISABLE;
+		} else if (readl(pullsel) & bit) {
+			*pullup = 1;
+			*arg = 1;
+		} else {
+			*pullup = 0;
+			*arg = 1;
+		}
+		return 0;
+	}
 
 	if (pin < MT6755_IOCFG_MSDC1_PIN_FIRST ||
 	    pin > MT6755_IOCFG_MSDC1_PIN_LAST)
@@ -191,8 +243,8 @@ static const struct mtk_pin_soc mt6755_data = {
 	.gpio_m = 0,
 	.base_names = mt6755_pinctrl_register_base_names,
 	.nbase_names = ARRAY_SIZE(mt6755_pinctrl_register_base_names),
-	.bias_set_combo = mt6755_msdc1_bias_set_combo,
-	.bias_get_combo = mt6755_msdc1_bias_get_combo,
+	.bias_set_combo = mt6755_bias_set_combo,
+	.bias_get_combo = mt6755_bias_get_combo,
 };
 
 static const struct of_device_id mt6755_pinctrl_of_match[] = {

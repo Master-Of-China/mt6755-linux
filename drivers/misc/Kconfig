@@ -578,6 +578,14 @@ source "drivers/misc/cardreader/Kconfig"
 source "drivers/misc/uacce/Kconfig"
 source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
+config GF516M
+	tristate "Goodix GF516M/GFx16M fingerprint sensor"
+	depends on SPI
+	help
+	  Identification driver for the Goodix GF516M/GFx16M SPI fingerprint
+	  sensor (Meizu M5 Note).  Exposes product_id and chip_version sysfs
+	  attributes.
+
 source "drivers/misc/mediatek/Kconfig"
 source "drivers/misc/mediatek/mt6755-md1/Kconfig"
 endmenu

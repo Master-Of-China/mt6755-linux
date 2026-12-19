@@ -210,6 +210,9 @@ static const struct mfd_cell mt6351_devs[] = {
 		.of_compatible = "mediatek,mt6351-keys"
 	}, { .name = "mt6351-battery",
 		.of_compatible = "mediatek,mt6351-battery"
+	}, {
+		.name = "mt6351-led",
+		.of_compatible = "mediatek,mt6351-led"
 	},
 };
 

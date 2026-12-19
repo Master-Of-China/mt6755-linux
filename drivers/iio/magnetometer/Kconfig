@@ -40,6 +40,16 @@ config AK09911
 	help
 	  Deprecated: AK09911 is now supported by AK8975 driver.
 
+config SENODIA_ST480
+	tristate "Senodia ST480 3-Axis Magnetometer"
+	depends on I2C
+	help
+	  Say yes here to build support for the Senodia ST480 3-axis
+	  magnetometer.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called st480.
+
 config BMC150_MAGN
 	tristate
 	select IIO_BUFFER

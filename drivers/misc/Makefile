@@ -69,3 +69,4 @@ obj-$(CONFIG_TPS6594_ESM)	+= tps6594-esm.o
 obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
 obj-y				+= mediatek/
 obj-$(CONFIG_MT6755_MD1_IMAGE)	+= mediatek/mt6755-md1/
+obj-$(CONFIG_GF516M)		+= gf516m.o

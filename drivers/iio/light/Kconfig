@@ -361,6 +361,16 @@ config LTR501
 	  This driver can also be built as a module.  If so, the module
 	  will be called ltr501.
 
+config LTR579
+	tristate "Lite-On LTR-579ALS ALS and proximity sensor"
+	depends on I2C
+	help
+	  Say yes here to build support for the Lite-On LTR-579ALS ambient
+	  light and proximity sensor.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called ltr579.
+
 config LTRF216A
 	tristate "Liteon LTRF216A Light Sensor"
 	depends on I2C

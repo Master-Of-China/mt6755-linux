@@ -77,12 +77,51 @@
 		awinic,mode = <1>;
 		sound-name-prefix = "Speaker Amp";
 	};
+
+	/* MT6351 LDO_VIBR vibrator motor, exposed via input FF_RUMBLE. */
+	haptic {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6351_vibr>;
+		min-microvolt = <3300000>;
+		max-microvolt = <3300000>;
+	};
+
+	/* Hall sensor on EINT11/GPIO11 (stock hall@0 / hall_1-eint).
+	 * The sensor output is open-drain with a pull-up: magnet present
+	 * pulls the line low, reported as standard SW_LID=1 (lid closed). */
+	hall: hall-sensor {
+		compatible = "gpio-keys";
+		label = "hall-sensor";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_pins>;
+
+		hall-switch {
+			label = "Hall switch";
+			gpios = <&pio 11 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+	};
 };
 
 /* MT6351 audio codec: MFD-ячейка "mediatek,mt6351-sound" (drivers/mfd/mt6397-core.c) */
 &pmic {
 	mt6351_sound: mt6351-sound {
 		compatible = "mediatek,mt6351-sound";
+	};
+
+	/* Notification LED "mx-led" on MT6351 ISINK0 (stock led@7). */
+	mt6351_led: led {
+		compatible = "mediatek,mt6351-led";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			label = "mx-led";
+		};
 	};
 
 	/* POWER/HOME are on the MT6351 and are also the suspend wake
@@ -395,6 +434,13 @@
 			bias-pull-down;
 		};
 	};
+
+	hall_pins: hall-pins {
+		pins-hall {
+			pinmux = <PINMUX_GPIO11__FUNC_GPIO>;
+			bias-pull-up;
+		};
+	};
 };
 
 /* USB (SSUSB/mtu3) только в режиме устройства; такты и питание: LK уже включил */
@@ -477,6 +523,53 @@
 	};
 };
 
+
+/* SPI0/GF516M fingerprint.
+ *
+ * The hardware SPI0 controller is unusable from the non-secure AP: ATF's
+ * DEVAPC table grants module 72 (SPI0) only SEC_RW_ONLY, so every AP access
+ * raises a DEVAPC violation and reads back zero.  Until that permission is
+ * changed (ATF table patch), drive the same pins as GPIO with spi-gpio:
+ *   GPIO95 = SPI0_MI  (MISO)
+ *   GPIO96 = SPI0_CSB (CS)
+ *   GPIO97 = SPI0_MO  (MOSI)
+ *   GPIO98 = SPI0_CLK (SCK)
+ * gpiod requests automatically switch the pins to mode 0 (GPIO). */
+/ {
+	spi0: spi@1100a000 {
+		compatible = "mediatek,mt6755-spi";
+		reg = <0 0x1100a000 0 0x1000>;
+		interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_LOW>;
+		clock-frequency = <109000000>;
+		mediatek,infracfg = <&infracfg>;
+		mediatek,pad-select = <0>;
+		num-cs = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	spi_gpio: spi-gpio {
+		compatible = "spi-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		sck-gpios = <&pio 98 GPIO_ACTIVE_HIGH>;
+		miso-gpios = <&pio 95 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&pio 97 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&pio 96 GPIO_ACTIVE_HIGH>;
+		num-chipselects = <1>;
+		status = "okay";
+
+		fingerprint@0 {
+			compatible = "goodix,gf516m";
+			reg = <0>;
+			spi-max-frequency = <100000>;
+			reset-gpios = <&pio 19 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pio>;
+			interrupts = <8 IRQ_TYPE_EDGE_RISING>;
+		};
+	};
+};
 
 /* I2C1: the charger (bq25890 at 0x6b) and sensors live here. LK has set the clocks up */
 / {
@@ -576,6 +669,36 @@
 		/* ti,use-ilim-pin; */  /* Раскомментируй, если используешь ILIM pin */
 	};
 
+	/* Senodia ST480: 3-axis magnetometer (compass). Stock driver probes
+	 * it at address 0x0c using the command-based protocol (0x50/0x60/0x4e/
+	 * 0x3e); ID read from reg 0x00 is 0x7c. Not to be confused with the
+	 * AK09911 that the m681 reference kernel was configured for. */
+	compass@c {
+		compatible = "senodia,st480";
+		reg = <0x0c>;
+	};
+
+	/* LTR-579ALS: ambient light + proximity, on the same I2C1 bus.
+	 * PART_ID (0x06) = 0xb1. IRQ (EINT6/GPIO6) is not wired up yet;
+	 * the driver polls on demand through IIO. */
+	light-sensor@53 {
+		compatible = "liteon,ltr579";
+		reg = <0x53>;
+		proximity-near-level = <200>;
+	};
+
+	/* Silergy SY7806 dual camera flash/torch LED controller at 0x63.
+	 * Pin functions from stock DTS: flash0_en GPIO115 (chip HW enable),
+	 * flash0_flen GPIO9 (flash strobe), flash0_tx GPIO116 (torch enable). */
+	flash@63 {
+		compatible = "silergy,sy7806";
+		reg = <0x63>;
+		label = "flash";
+		enable-gpios = <&pio 115 GPIO_ACTIVE_HIGH>;
+		strobe-gpios = <&pio 9 GPIO_ACTIVE_HIGH>;
+		torch-gpios = <&pio 116 GPIO_ACTIVE_HIGH>;
+	};
+
 	/* ICM-20608D: 6-axis IMU (accel + gyro + temp), WHO_AM_I = 0xae.
 	 * Физически акселерометр M5 Note — именно этот чип: стоковый
 	 * gsensor@68 (reg = <0x69>) не отвечает на шине, зато 0x68 живой.
@@ -585,14 +708,15 @@
 	 * два пути: accel/mpu6515.c явно выключает INT (SetIntEnable(0)) и
 	 * работает через SCP sensor hub, а staging inv_mpu хардкодит
 	 * GPIO17/EINT17 и запрашивает threaded IRQ. В стоковом DTB у
-	 * gyroscope@0 есть pinctrl с GPIO4 (bias-pull-down), но номера IRQ
-	 * нет. Замер на железе: GPIO4 — режим GPIO, GPIO17 — режим 5, оба
-	 * на вход; EINT4/EINT17/EINT31 замаскированы, INT_ENABLE чипа = 0.
-	 * Активного IRQ после загрузки нет. Пока без IRQ: mainline-драйвер
-	 * даёт raw-каналы, но без буфера/триггера. */
+	 * gyroscope@0 есть pinctrl с GPIO4 (bias-pull-down), а отдельный узел
+	 * `gyro` в стоковом DTS вешает EINT4 (rising). GPIO17 — режим 5, но
+	 * на этой плате INT1 идёт на GPIO4/EINT4. Подключаем IRQ, чтобы
+	 * mainline-драйвер смог поднять свой trigger и буфер FIFO. */
 	imu@68 {
 		compatible = "invensense,icm20608d";
 		reg = <0x68>;
+		interrupt-parent = <&pio>;
+		interrupts = <4 IRQ_TYPE_EDGE_RISING>;
 		status = "okay";
 
 		/* Оси подобраны на железе 28.11 (телефон экраном вверх):
