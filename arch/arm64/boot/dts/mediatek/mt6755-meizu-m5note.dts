@@ -68,13 +68,13 @@
 
 	/* Внешний К-усилитель громкоговорителя Awinic AW8738.
 	 * Стоковый узел ext_pa_aw8738: papins@0 = GPIO100, output-high.
-	 * awinic,mode = 1 — максимальный лимит speaker-guard (1.2 Вт
-	 * у совместимых AW8736/AW8737A); сток ставил 4 на воспроизведении.
+	 * Сток на воспроизведении выставлял mode 4 (4 импульса one-wire),
+	 * GPIO100 при этом остаётся high до окончания воспроизведения.
 	 */
 	speaker_amp: audio-amplifier {
 		compatible = "awinic,aw8738";
 		mode-gpios = <&pio 100 GPIO_ACTIVE_HIGH>;
-		awinic,mode = <1>;
+		awinic,mode = <4>;
 		sound-name-prefix = "Speaker Amp";
 	};
 
@@ -145,10 +145,20 @@
 /* AFE: стоковый mt_soc_dl1_pcm@11220000, прерывание GIC SPI 0x8e = 142,
  * level-low. Такты аудио уже включены LK. */
 / {
+	aud_26m_clk: aud-clock-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
 	afe: audio@11220000 {
 		compatible = "mediatek,mt6755-audio";
 		reg = <0 0x11220000 0 0x1000>;
 		interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&aud_26m_clk>;
+		clock-names = "mtkaif_26m_clk";
+		mediatek,spm = <&scpsys>;
+		mediatek,infracfg = <&infracfg>;
 		status = "okay";
 	};
 
