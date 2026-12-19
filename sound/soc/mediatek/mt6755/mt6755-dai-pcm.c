@@ -79,6 +79,33 @@ enum AUD_PCM_EN {
 	AUD_PCM_EN_ENABLE = 1
 };
 
+/*
+ * MT6755 PCM2 (MD1) uses the vendor non-linear connection matrix:
+ *   PCM_2 TX: O17/O18, PCM_2 RX: I14  (AudDrv_Afe.h: PCM_2 = O17,O18,I14)
+ *   I03 (ADDA_UL_CH1) -> O17: AFE_CONN4 bit 13
+ *   I04 (ADDA_UL_CH2) -> O18: AFE_CONN4 bit 16
+ *   I14 (PCM_2_CAP_CH1) -> O03/O04: AFE_CONN3 bit 27 / AFE_CONN4 bit 0
+ *   I10/I11 (HW_GAIN1_OUT_CH1/2) -> O17/O18: AFE_GAIN1_CONN bits 24/25
+ *   I05/I06 (DL1_CH1/2) -> O13/O14 (HW_GAIN1 input):
+ *       AFE_GAIN1_CONN bits 16/21
+ */
+static int mtk_hw_gain1_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* Let HW gain ramp up from zero when the path powers on. */
+		regmap_write(afe->regmap, AFE_GAIN1_CUR, 0);
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
 /* dai component */
 static const struct snd_kcontrol_new mtk_pcm_1_playback_ch1_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN7,
@@ -100,26 +127,38 @@ static const struct snd_kcontrol_new mtk_pcm_1_playback_ch4_mix[] = {
 };
 
 static const struct snd_kcontrol_new mtk_pcm_2_playback_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN17,
-				    I_ADDA_UL_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN17,
-				    I_DL2_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN4, 13, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1_VOICE", AFE_CONN4, 13, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("HW_GAIN1_OUT_CH1", AFE_GAIN1_CONN,
+				    24, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_pcm_2_playback_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN18,
-				    I_ADDA_UL_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN18,
-				    I_DL2_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN4, 16, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2_VOICE", AFE_CONN4, 16, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("HW_GAIN1_OUT_CH2", AFE_GAIN1_CONN,
+				    25, 1, 0),
 };
 
-static const struct snd_kcontrol_new mtk_pcm_2_playback_ch4_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN24,
-				    I_DL1_CH1, 1, 0),
+static const struct snd_kcontrol_new mtk_hw_gain1_in_ch1_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_GAIN1_CONN, 16, 1, 0),
+};
+
+static const struct snd_kcontrol_new mtk_hw_gain1_in_ch2_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_GAIN1_CONN, 21, 1, 0),
 };
 
 static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 	/* inter-connections */
+	SND_SOC_DAPM_MIXER("HW_GAIN1_IN_CH1", SND_SOC_NOPM, 0, 0,
+			   mtk_hw_gain1_in_ch1_mix,
+			   ARRAY_SIZE(mtk_hw_gain1_in_ch1_mix)),
+	SND_SOC_DAPM_MIXER("HW_GAIN1_IN_CH2", SND_SOC_NOPM, 0, 0,
+			   mtk_hw_gain1_in_ch2_mix,
+			   ARRAY_SIZE(mtk_hw_gain1_in_ch2_mix)),
+	SND_SOC_DAPM_SUPPLY("HW Gain 1", AFE_GAIN1_CON0, 0, 0,
+			    mtk_hw_gain1_event, SND_SOC_DAPM_PRE_PMU),
+
 	SND_SOC_DAPM_MIXER("PCM_1_PB_CH1", SND_SOC_NOPM, 0, 0,
 			   mtk_pcm_1_playback_ch1_mix,
 			   ARRAY_SIZE(mtk_pcm_1_playback_ch1_mix)),
@@ -135,9 +174,6 @@ static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("PCM_2_PB_CH2", SND_SOC_NOPM, 0, 0,
 			   mtk_pcm_2_playback_ch2_mix,
 			   ARRAY_SIZE(mtk_pcm_2_playback_ch2_mix)),
-	SND_SOC_DAPM_MIXER("PCM_2_PB_CH4", SND_SOC_NOPM, 0, 0,
-			   mtk_pcm_2_playback_ch4_mix,
-			   ARRAY_SIZE(mtk_pcm_2_playback_ch4_mix)),
 
 	SND_SOC_DAPM_SUPPLY("PCM_1_EN", PCM_INTF_CON1, PCM_EN_SFT, 0,
 			    NULL, 0),
@@ -157,7 +193,6 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"PCM 1 Playback", NULL, "PCM_1_PB_CH4"},
 	{"PCM 2 Playback", NULL, "PCM_2_PB_CH1"},
 	{"PCM 2 Playback", NULL, "PCM_2_PB_CH2"},
-	{"PCM 2 Playback", NULL, "PCM_2_PB_CH4"},
 
 	{"PCM 1 Playback", NULL, "PCM_1_EN"},
 	{"PCM 2 Playback", NULL, "PCM_2_EN"},
@@ -172,12 +207,93 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"PCM_1_PB_CH1", "DL2_CH1", "DL2"},
 	{"PCM_1_PB_CH2", "DL2_CH2", "DL2"},
 	{"PCM_1_PB_CH4", "DL1_CH1", "DL1"},
-	{"PCM_2_PB_CH1", "DL2_CH1", "DL2"},
-	{"PCM_2_PB_CH2", "DL2_CH2", "DL2"},
-	{"PCM_2_PB_CH4", "DL1_CH1", "DL1"},
+
+	/* AP playback (DL1) -> HW gain1 -> PCM2 TX (MD1 uplink) */
+	{"HW_GAIN1_IN_CH1", "DL1_CH1", "DL1"},
+	{"HW_GAIN1_IN_CH2", "DL1_CH2", "DL1"},
+	{"HW_GAIN1_IN_CH1", NULL, "HW Gain 1"},
+	{"HW_GAIN1_IN_CH2", NULL, "HW Gain 1"},
+	{"PCM_2_PB_CH1", "HW_GAIN1_OUT_CH1", "HW_GAIN1_IN_CH1"},
+	{"PCM_2_PB_CH2", "HW_GAIN1_OUT_CH2", "HW_GAIN1_IN_CH2"},
+
+	/* Voice call uplink: ADDA capture (mic) -> PCM2 TX (MD1).  The
+	 * separate _VOICE switches share the same AFE_CONN4 bits as the
+	 * hostless-speech controls, but their DAPM source is ADDA Capture. */
+	{"PCM_2_PB_CH1", "ADDA_UL_CH1_VOICE", "ADDA Capture"},
+	{"PCM_2_PB_CH2", "ADDA_UL_CH2_VOICE", "ADDA Capture"},
 };
 
 /* dai ops */
+static unsigned int mt6755_pcm_mode(struct mtk_base_afe *afe,
+				    unsigned int rate)
+{
+	switch (rate) {
+	case 8000:
+		return AUD_PCM_MODE_PCM_MODE_8K;
+	case 16000:
+		return AUD_PCM_MODE_PCM_MODE_16K;
+	case 32000:
+		return AUD_PCM_MODE_PCM_MODE_32K;
+	case 48000:
+		return AUD_PCM_MODE_PCM_MODE_48K;
+	default:
+		dev_warn(afe->dev, "%s(), rate %u invalid, use 16kHz\n",
+			 __func__, rate);
+		return AUD_PCM_MODE_PCM_MODE_16K;
+	}
+}
+
+/* Vendor SetModemPcmConfig(): MD1 (PCM2) ASRC settings for narrowband /
+ * wideband voice.  The PCM2 interface itself is clocked by MD1, so the
+ * async FIFO/ASRC bridge has to match its rate.
+ */
+static void mtk_configure_pcm2_asrc(struct mtk_base_afe *afe,
+				    unsigned int rate)
+{
+	u32 con1, con7;
+
+	switch (rate) {
+	case 8000:
+		con1 = 0x00098580;
+		con7 = 0x0004c2c0;
+		break;
+	case 16000:
+		con1 = 0x0004c2c0;
+		con7 = 0x00026160;
+		break;
+	case 32000:
+		con1 = 0x00026160;
+		con7 = 0x000130b0;
+		break;
+	default:
+		return;
+	}
+
+	regmap_write(afe->regmap, AFE_ASRC2_CON1, con1);
+	regmap_write(afe->regmap, AFE_ASRC2_CON2, 0x00400000);
+	regmap_write(afe->regmap, AFE_ASRC2_CON3, 0x00400000);
+	regmap_write(afe->regmap, AFE_ASRC2_CON4, con1);
+	regmap_write(afe->regmap, AFE_ASRC2_CON7, con7);
+
+	regmap_write(afe->regmap, AFE_ASRC3_CON1, con1);
+	regmap_write(afe->regmap, AFE_ASRC3_CON2, 0x00400000);
+	regmap_write(afe->regmap, AFE_ASRC3_CON3, 0x00400000);
+	regmap_write(afe->regmap, AFE_ASRC3_CON4, con1);
+	regmap_write(afe->regmap, AFE_ASRC3_CON7, con7);
+}
+
+/* HW gain1 is used to route DL1 (AP playback) into PCM2 TX (MD1 uplink). */
+static void mtk_configure_hw_gain1(struct mtk_base_afe *afe,
+				   unsigned int rate)
+{
+	unsigned int rate_reg = mt6755_general_rate_transform(afe->dev, rate);
+	unsigned int con0 = (0x40 << 8) | (rate_reg << 4);
+
+	regmap_update_bits(afe->regmap, AFE_GAIN1_CON0, 0xfff0, con0);
+	/* 0x10000 is the 0 dB target used by the vendor voice/FM paths. */
+	regmap_write(afe->regmap, AFE_GAIN1_CON1, 0x10000);
+}
+
 static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
 				 struct snd_soc_dai *dai)
@@ -186,15 +302,15 @@ static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dapm_widget *p = snd_soc_dai_get_widget_playback(dai);
 	struct snd_soc_dapm_widget *c = snd_soc_dai_get_widget_capture(dai);
 	unsigned int rate = params_rate(params);
-	unsigned int rate_reg = mt6755_rate_transform(afe->dev, rate, dai->id);
+	unsigned int mode = mt6755_pcm_mode(afe, rate);
 	unsigned int pcm_con = 0;
 
-	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d, rate_reg %d, widget active p %d, c %d\n",
+	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d, mode %d, widget active p %d, c %d\n",
 		__func__,
 		dai->id,
 		substream->stream,
 		rate,
-		rate_reg,
+		mode,
 		p->active,
 		c->active);
 
@@ -212,7 +328,7 @@ static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
 		pcm_con |= AUD_BT_MODE_DUAL_MIC_ON_TX << PCM_BT_MODE_SFT;
 		pcm_con |= AUD_PCM_AFIFO_AFIFO << PCM_BYP_ASRC_SFT;
 		pcm_con |= AUD_PCM_CLOCK_SLAVE_MODE << PCM_SLAVE_SFT;
-		pcm_con |= rate_reg << PCM_MODE_SFT;
+		pcm_con |= mode << PCM_MODE_SFT;
 		pcm_con |= AUD_PCM_FMT_PCM_MODE_B << PCM_FMT_SFT;
 
 		regmap_update_bits(afe->regmap, PCM_INTF_CON1,
@@ -224,11 +340,13 @@ static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
 		pcm_con |= AUD_BT_MODE_DUAL_MIC_ON_TX << PCM2_BT_MODE_SFT;
 		pcm_con |= AUD_PCM_AFIFO_AFIFO << PCM2_AFIFO_SFT;
 		pcm_con |= AUD_PCM_WLEN_PCM_32_BCK_CYCLES << PCM2_WLEN_SFT;
-		pcm_con |= rate_reg << PCM2_MODE_SFT;
+		pcm_con |= mode << PCM2_MODE_SFT;
 		pcm_con |= AUD_PCM_FMT_PCM_MODE_B << PCM2_FMT_SFT;
 
 		regmap_update_bits(afe->regmap, PCM2_INTF_CON,
 				   0xfffffffe, pcm_con);
+		mtk_configure_pcm2_asrc(afe, rate);
+		mtk_configure_hw_gain1(afe, rate);
 		break;
 	default:
 		dev_warn(afe->dev, "%s(), id %d not support\n",

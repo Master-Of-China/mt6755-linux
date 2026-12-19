@@ -185,10 +185,12 @@ static struct snd_soc_dai_link mt6755_mt6351_dai_links[] = {
 };
 
 /* Внешний усилитель громкоговорителя: его DAPM-виджет DRV дёргает GPIO100
- * (one-wire mode) только когда карта connecting его в граф. */
+ * (one-wire mode) только когда карта connecting его в граф.
+ * ASoC ищет aux-компонент по component->name (= dev_name() DT-узла
+ * audio-amplifier), а не по имени драйвера/совместимого. */
 static struct snd_soc_aux_dev mt6755_mt6351_aux_dev[] = {
 	{
-		.dlc.name = "aw8738",
+		.dlc.name = "audio-amplifier",
 	},
 };
 
@@ -196,11 +198,10 @@ static const struct snd_soc_dapm_widget mt6755_mt6351_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("Speaker"),
 };
 
-/* MT6351 feeding the external PA: on this board the loudspeaker path is
- * HPL/HPR (LoudSPK Playback) -> AW8738 -> speaker. */
+/* MT6351 feeding the external PA: по стоковому эталону динамик подключён
+ * к LINEOUT L (LOL Buffer), HPL/HPR при этом выключены. */
 static const struct snd_soc_dapm_route mt6755_mt6351_routes[] = {
-	{ "Speaker Amp IN", NULL, "Headphone L" },
-	{ "Speaker Amp IN", NULL, "Headphone R" },
+	{ "Speaker Amp IN", NULL, "LINEOUT L" },
 	{ "Speaker", NULL, "Speaker Amp OUT" },
 };
 

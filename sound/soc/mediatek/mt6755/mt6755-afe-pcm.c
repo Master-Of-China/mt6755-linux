@@ -272,47 +272,54 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 	},
 };
 
-/* dma widget & routes*/
+/* dma widget & routes
+ *
+ * MT6755 has a non-linear connection matrix (vendor
+ * mt_soc_afe_connection.c).  ADDA uplink outputs I03/I04 map to:
+ *   VUL_DATA2 memif (UL1): O21/O22 -> AFE_CONN5 bit31, AFE_CONN6 bit3
+ *   AWB memif (UL2):       O05/O06 -> AFE_CONN2 bit18, AFE_CONN2 bit23
+ *   VUL memif (UL3):       O09/O10 -> AFE_CONN3 bit0,  AFE_CONN3 bit3
+ */
 static const struct snd_kcontrol_new memif_ul1_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN21,
-				    I_ADDA_UL_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN5,
+				    31, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul1_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN22,
-				    I_ADDA_UL_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN6,
+				    3, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul2_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN5,
-				    I_ADDA_UL_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN5,
-				    I_DL1_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN5,
-				    I_DL2_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN2,
+				    18, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN2,
+				    19, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN2,
+				    20, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN5,
 				    I_DL3_CH1, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul2_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN6,
-				    I_ADDA_UL_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN6,
-				    I_DL1_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN6,
-				    I_DL2_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN2,
+				    23, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN2,
+				    24, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN2,
+				    25, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN6,
 				    I_DL3_CH2, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul3_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN9,
-				    I_ADDA_UL_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN3,
+				    0, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul3_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN10,
-				    I_ADDA_UL_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN3,
+				    3, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul_mono_1_mix[] = {
@@ -692,9 +699,9 @@ static int mt6755_afe_runtime_resume(struct device *dev)
 	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
 			   CPU_HD_ALIGN_MASK_SFT, 0);
 
-	/* set all output port to 24bit */
-	regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
-			   0x3fffffff, 0x3fffffff);
+	/* Output connection word length is configured per DAI in hw_params
+	 * (AFE_CONN_24BIT), start from 16-bit outputs. */
+	regmap_update_bits(afe->regmap, AFE_CONN_24BIT, 0x3fffffff, 0);
 
 	/* enable AFE */
 	regmap_update_bits(afe->regmap, AFE_DAC_CON0,
@@ -764,13 +771,6 @@ static int mt6755_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->dev = &pdev->dev;
 	dev = afe->dev;
 
-	/* initial audio related clock */
-	ret = mt6755_init_clock(afe);
-	if (ret) {
-		dev_err(dev, "init clock error\n");
-		return ret;
-	}
-
 	/* regmap init */
 	afe->base_addr = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(afe->base_addr))
@@ -780,6 +780,13 @@ static int mt6755_afe_pcm_dev_probe(struct platform_device *pdev)
 					    &mt6755_afe_regmap_config);
 	if (IS_ERR(afe->regmap))
 		return PTR_ERR(afe->regmap);
+
+	/* initial audio related clock */
+	ret = mt6755_init_clock(afe);
+	if (ret) {
+		dev_err(dev, "init clock error\n");
+		return ret;
+	}
 
 	/* init memif */
 	afe->memif_size = MT6755_MEMIF_NUM;

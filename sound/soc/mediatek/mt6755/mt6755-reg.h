@@ -121,6 +121,7 @@
 #define AFE_GAIN1_CON1            0x0414
 #define AFE_GAIN1_CON2            0x0418
 #define AFE_GAIN1_CON3            0x041c
+#define AFE_GAIN1_CONN            0x0420
 /* MT6755: CONN7..10 смещены относительно MT6797 (стоковый AudDrv_Afe.h) */
 #define AFE_CONN7                 0x0460
 #define AFE_GAIN1_CUR             0x0424

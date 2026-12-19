@@ -42,9 +42,12 @@ enum {
 };
 
 struct clk;
+struct regmap;
 
 struct mt6755_afe_private {
 	struct clk **clk;
+	struct regmap *spm;
+	struct regmap *infracfg;
 };
 
 unsigned int mt6755_general_rate_transform(struct device *dev,

@@ -7,6 +7,7 @@
 
 #include <linux/regmap.h>
 #include <linux/delay.h>
+#include <sound/pcm_params.h>
 #include "mt6755-afe-common.h"
 #include "mt6755-interconnection.h"
 #include "mt6755-reg.h"
@@ -91,40 +92,48 @@ static unsigned int adda_ul_rate_transform(struct mtk_base_afe *afe,
 	}
 }
 
-/* dai component */
+/* dai component
+ *
+ * MT6755 has a non-linear connection matrix: each (input, output) pair
+ * has its own register and bit.  The values below are taken from the
+ * vendor mt_soc_afe_connection.c tables for output O03 (ADDA_DL_CH1)
+ * and O04 (ADDA_DL_CH2):
+ *   I05 (DL1_CH1) -> O03: AFE_CONN1 bit21
+ *   I06 (DL1_CH2) -> O04: AFE_CONN2 bit6
+ *   I05 (DL1_CH1) -> O04: AFE_CONN2 bit5
+ * Using the old AFE_CONN3/4 bits made the AFE run but routed no audio.
+ */
 static const struct snd_kcontrol_new mtk_adda_dl_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN3, I_DL1_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN3, I_DL2_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN1, 21, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN1, 23, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN3, I_DL3_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN3,
-				    I_ADDA_UL_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN3,
-				    I_ADDA_UL_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN3,
-				    I_PCM_1_CAP_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN1, 20, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN1, 19, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN1, 25, 1, 0),
+	/* Vendor voice_md1: I14 (MD1 PCM RX) -> O03 (ADDA_DL_CH1). */
 	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN3,
-				    I_PCM_2_CAP_CH1, 1, 0),
+				    27, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1_VOICE", AFE_CONN3,
+				    27, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_adda_dl_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN4, I_DL1_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN4, I_DL1_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN4, I_DL2_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN4, I_DL2_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN2, 5, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN2, 6, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN2, 7, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN2, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN4, I_DL3_CH1, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN4, I_DL3_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN4,
-				    I_ADDA_UL_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN4,
-				    I_ADDA_UL_CH1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN4,
-				    I_PCM_1_CAP_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN2, 4, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN2, 3, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN2, 9, 1, 0),
+	/* Vendor voice_md1: I14 (MD1 PCM RX) -> O04 (ADDA_DL_CH2). */
 	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN4,
-				    I_PCM_2_CAP_CH1, 1, 0),
+				    0, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1_VOICE", AFE_CONN4,
+				    0, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH2", AFE_CONN4,
 				    I_PCM_1_CAP_CH2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH2", AFE_CONN4,
-				    I_PCM_2_CAP_CH2, 1, 0),
 };
 
 static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
@@ -208,6 +217,11 @@ static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
 	{"ADDA_DL_CH2", "DL3_CH1", "DL3"},
 	{"ADDA_DL_CH2", "DL3_CH2", "DL3"},
 
+	/* Voice call downlink: MD1 PCM RX -> ADDA DAC.  DL1 is used only
+	 * as an active DAPM anchor (the stream is kept open in silence). */
+	{"ADDA_DL_CH1", "PCM_2_CAP_CH1_VOICE", "DL1"},
+	{"ADDA_DL_CH2", "PCM_2_CAP_CH1_VOICE", "DL1"},
+
 	{"ADDA Playback", NULL, "ADDA_DL_CH1"},
 	{"ADDA Playback", NULL, "ADDA_DL_CH2"},
 
@@ -240,10 +254,34 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		unsigned int dl_src2_con0 = 0;
 		unsigned int dl_src2_con1 = 0;
+		unsigned int rate_val = mt6755_general_rate_transform(afe->dev,
+								     rate);
+		unsigned int fmt = params_format(params);
+		bool is_32bit = fmt == SNDRV_PCM_FORMAT_S32_LE ||
+				fmt == SNDRV_PCM_FORMAT_U32_LE ||
+				fmt == SNDRV_PCM_FORMAT_S24_LE ||
+				fmt == SNDRV_PCM_FORMAT_U24_LE;
+		unsigned int i2s_con;
 
 		/* clean predistortion */
 		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON0, 0);
 		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON1, 0);
+
+		/* The MT6351 DAC is fed through the AFE I2S1 output port
+		 * (vendor SetI2SDacOut): configure its rate, I2S format,
+		 * word length and enable it.  Mainline forgot this part,
+		 * so the ADDA path ran but the serial link stayed off. */
+		i2s_con = (rate_val << 8) | (1 << 3) |
+			  (is_32bit ? (1 << 1) : 0) | 1;
+		regmap_update_bits(afe->regmap, AFE_I2S_CON1, 0x00001f0f,
+				   i2s_con);
+		regmap_update_bits(afe->regmap, AFE_DAC_CON1,
+				   0xf << I2S_MODE_SFT, rate_val << I2S_MODE_SFT);
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x3 << 16, is_32bit ? (1 << 16) : 0);
+		regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+				   BIT(3) | BIT(4),
+				   is_32bit ? (BIT(3) | BIT(4)) : 0);
 
 		/* set input sampling rate */
 		dl_src2_con0 = adda_dl_rate_transform(afe, rate) << 28;
@@ -298,37 +336,27 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 
 		voice_mode = adda_ul_rate_transform(afe, rate);
 
-		ul_src_con0 |= (voice_mode << 17) & (0x7 << 17);
+		/* Vendor SetI2SAdcIn: both UL rate fields (bits 17:18 and
+		 * 19:20) carry the voice mode.  Missing bit 19 left the
+		 * ADDA uplink silent. */
+		ul_src_con0 |= ((voice_mode << 19) | (voice_mode << 17)) &
+			       0x001E0000;
 
 		/* up8x txif sat on */
 		regmap_write(afe->regmap, AFE_ADDA_NEWIF_CFG0, 0x03F87201);
 
-		if (rate >= 96000) {	/* hires */
+		if (rate >= 96000)	/* hires */
 			/* use hires format [1 0 23] */
 			regmap_update_bits(afe->regmap,
 					   AFE_ADDA_NEWIF_CFG0,
 					   0x1 << 5,
 					   0x1 << 5);
 
-			regmap_update_bits(afe->regmap,
-					   AFE_ADDA_NEWIF_CFG2,
-					   0xf << 28,
-					   voice_mode << 28);
-		} else {	/* normal 8~48k */
-			/* use fixed 260k anc path */
-			regmap_update_bits(afe->regmap,
-					   AFE_ADDA_NEWIF_CFG2,
-					   0xf << 28,
-					   8 << 28);
-
-			/* ul_use_cic_out */
-			ul_src_con0 |= 0x1 << 20;
-		}
-
+		/* up8x rxif adc voice mode (bits 10:11) */
 		regmap_update_bits(afe->regmap,
-				   AFE_ADDA_NEWIF_CFG2,
-				   0xf << 28,
-				   8 << 28);
+				   AFE_ADDA_NEWIF_CFG1,
+				   0x00000C00,
+				   ((voice_mode < 3) ? 1 : 3) << 10);
 
 		regmap_update_bits(afe->regmap,
 				   AFE_ADDA_UL_SRC_CON0,
