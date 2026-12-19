@@ -195,6 +195,7 @@ struct mt6351_priv {
 	int ana_gain[AUDIO_ANALOG_VOLUME_TYPE_MAX];
 
 	int hp_en_counter;
+	bool capture_settle_pending;
 };
 
 static void set_hp_gain_zero(struct snd_soc_component *cmpnt)
@@ -855,10 +856,24 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
 		regmap_update_bits(cmpnt->regmap, MT6351_AFE_DCCLK_CFG0,
 				   0xffff, 0x2061);
 
-		/* UL sample rate and mode configure */
-		regmap_update_bits(cmpnt->regmap, MT6351_AFE_UL_SRC_CON0_H,
-				   0x000E,
-				   get_cap_reg_val(cmpnt, priv->ul_rate) << 1);
+		/* UL sample rate and mode configure: rate in bits1:2 and
+		 * the same rate/mode value in bits3:4, plus bit3 (ADC/UL
+		 * path enable) + bits1:2 = rate for standard 8-48 kHz
+		 * rates from the vendor driver (rate | 4) << 1. */
+		{
+			unsigned int rate_val = get_cap_reg_val(cmpnt,
+							       priv->ul_rate);
+			unsigned int src_h;
+
+			if (rate_val <= 3)
+				src_h = (rate_val << 1) | BIT(3);
+			else
+				src_h = rate_val << 1;
+
+			regmap_update_bits(cmpnt->regmap,
+					   MT6351_AFE_UL_SRC_CON0_H,
+					   0x001E, src_h & 0x001E);
+		}
 
 		/* fixed 260k path for 8/16/32/48 */
 		if (priv->ul_rate <= 48000) {
@@ -875,6 +890,15 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
 		}
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/* Return DCC clock and UL rate config to defaults, as
+		 * vendor TurnOnADcPowerDCC() does on power-down. */
+		regmap_update_bits(cmpnt->regmap, MT6351_AFE_DCCLK_CFG0,
+				   0xffff, 0x2060);
+		regmap_update_bits(cmpnt->regmap, MT6351_AFE_DCCLK_CFG0,
+				   0xffff, 0x0fe2);
+		regmap_update_bits(cmpnt->regmap, MT6351_AFE_UL_SRC_CON0_H,
+				   0x001e, 0x0000);
+
 		/* fixed 260k path for 8/16/32/48 */
 		if (priv->ul_rate <= 48000) {
 			/* anc ul path src on */
@@ -927,21 +951,43 @@ static int mt_pga_left_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		/* Audio L PGA precharge on */
+		/* Audio L PGA mode: 1_DCC with DCC precharge on.
+		 * Precharge is cleared after ADC L powers up (vendor
+		 * sequence: ADC on, ~100us, precharge off). */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON0,
-				   0x3 << RG_AUDPREAMPLDCPRECHARGE,
-				   0x1 << RG_AUDPREAMPLDCPRECHARGE);
-		/* Audio L PGA mode: 1_DCC */
-		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON0,
-				   0x3 << RG_AUDPREAMPLDCCEN,
-				   0x1 << RG_AUDPREAMPLDCCEN);
+				   (0x1 << RG_AUDPREAMPLDCCEN) |
+				   (0x1 << RG_AUDPREAMPLDCPRECHARGE),
+				   (0x1 << RG_AUDPREAMPLDCCEN) |
+				   (0x1 << RG_AUDPREAMPLDCPRECHARGE));
 		break;
+	case SND_SOC_DAPM_POST_PMD:
+		/* Disable DCC/precharge when PGA is off (vendor clears
+		 * the analog capture bits on power-down). */
+		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON0,
+				   (0x1 << RG_AUDPREAMPLDCCEN) |
+				   (0x1 << RG_AUDPREAMPLDCPRECHARGE),
+				   0);
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+static int mt_adc_left_event(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol,
+			     int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6351_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		usleep_range(100, 120);
-		/* Audio L PGA precharge off */
+		/* Audio L PGA precharge off, keep DCC enabled */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON0,
-				   0x3 << RG_AUDPREAMPLDCPRECHARGE,
-				   0x0 << RG_AUDPREAMPLDCPRECHARGE);
+				   0x1 << RG_AUDPREAMPLDCPRECHARGE, 0x0);
+		priv->capture_settle_pending = true;
 		break;
 	default:
 		break;
@@ -957,25 +1003,63 @@ static int mt_pga_right_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		/* Audio R PGA precharge on */
+		/* Audio R PGA mode: 1_DCC with DCC precharge on. */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON1,
-				   0x3 << RG_AUDPREAMPRDCPRECHARGE,
-				   0x1 << RG_AUDPREAMPRDCPRECHARGE);
-		/* Audio R PGA mode: 1_DCC */
-		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON1,
-				   0x3 << RG_AUDPREAMPRDCCEN,
-				   0x1 << RG_AUDPREAMPRDCCEN);
+				   (0x1 << RG_AUDPREAMPRDCCEN) |
+				   (0x1 << RG_AUDPREAMPRDCPRECHARGE),
+				   (0x1 << RG_AUDPREAMPRDCCEN) |
+				   (0x1 << RG_AUDPREAMPRDCPRECHARGE));
 		break;
-	case SND_SOC_DAPM_POST_PMU:
-		usleep_range(100, 120);
-		/* Audio R PGA precharge off */
+	case SND_SOC_DAPM_POST_PMD:
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON1,
-				   0x3 << RG_AUDPREAMPRDCPRECHARGE,
-				   0x0 << RG_AUDPREAMPRDCPRECHARGE);
+				   (0x1 << RG_AUDPREAMPRDCCEN) |
+				   (0x1 << RG_AUDPREAMPRDCPRECHARGE),
+				   0);
 		break;
 	default:
 		break;
 	}
+	return 0;
+}
+
+static int mt_adc_right_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol,
+			      int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6351_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_POST_PMU:
+		usleep_range(100, 120);
+		/* Audio R PGA precharge off, keep DCC enabled */
+		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON1,
+				   0x1 << RG_AUDPREAMPRDCPRECHARGE, 0x0);
+		priv->capture_settle_pending = true;
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+/* Delay after the analog capture path is powered so the DCC transient
+ * does not land in the first captured samples.  DAPM's POST widget runs
+ * at the end of the power-up sequence, still inside prepare, before the
+ * DMA stream is started. */
+static int mt_post_event(struct snd_soc_dapm_widget *w,
+			 struct snd_kcontrol *kcontrol,
+			 int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6351_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	if (event != SND_SOC_DAPM_POST_PMU || !priv->capture_settle_pending)
+		return 0;
+
+	priv->capture_settle_pending = false;
+	msleep(600);
+
 	return 0;
 }
 
@@ -1207,6 +1291,8 @@ static const struct snd_soc_dapm_widget mt6351_dapm_widgets[] = {
 			       mt_aif_out_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
 
+	SND_SOC_DAPM_POST("Capture Settle", mt_post_event),
+
 	SND_SOC_DAPM_SUPPLY_S("VUSB33_LDO", SUPPLY_SUBSEQ_ENABLE,
 			      MT6351_LDO_VUSB33_CON0, RG_VUSB33_EN, 0,
 			      NULL, 0),
@@ -1234,10 +1320,12 @@ static const struct snd_soc_dapm_widget mt6351_dapm_widgets[] = {
 	SND_SOC_DAPM_MUX("ADC R Mux", SND_SOC_NOPM, 0, 0,
 			 &adc_right_mux_control),
 
-	SND_SOC_DAPM_ADC("ADC L", NULL,
-			 MT6351_AUDENC_ANA_CON0, RG_AUDADCLPWRUP, 0),
-	SND_SOC_DAPM_ADC("ADC R", NULL,
-			 MT6351_AUDENC_ANA_CON1, RG_AUDADCRPWRUP, 0),
+	SND_SOC_DAPM_ADC_E("ADC L", NULL,
+			   MT6351_AUDENC_ANA_CON0, RG_AUDADCLPWRUP, 0,
+			   mt_adc_left_event, SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_ADC_E("ADC R", NULL,
+			   MT6351_AUDENC_ANA_CON1, RG_AUDADCRPWRUP, 0,
+			   mt_adc_right_event, SND_SOC_DAPM_POST_PMU),
 
 	SND_SOC_DAPM_MUX("PGA L Mux", SND_SOC_NOPM, 0, 0,
 			 &pga_left_mux_control),
@@ -1247,11 +1335,11 @@ static const struct snd_soc_dapm_widget mt6351_dapm_widgets[] = {
 	SND_SOC_DAPM_PGA_E("PGA L", MT6351_AUDENC_ANA_CON0, RG_AUDPREAMPLON, 0,
 			   NULL, 0,
 			   mt_pga_left_event,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_PGA_E("PGA R", MT6351_AUDENC_ANA_CON1, RG_AUDPREAMPRON, 0,
 			   NULL, 0,
 			   mt_pga_right_event,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	/* main mic mic bias */
 	SND_SOC_DAPM_SUPPLY_S("Mic Bias 0", SUPPLY_SUBSEQ_MICBIAS,
@@ -1407,6 +1495,11 @@ static const struct snd_soc_dapm_route mt6351_dapm_routes[] = {
 
 static int mt6351_codec_init_reg(struct snd_soc_component *cmpnt)
 {
+	/* LK/stock leaves bits 14:15 of AUDIO_TOP_CON0 set; the stock
+	 * driver always writes 0x20/0x00 there.  Clear them so they do
+	 * not keep the digital audio block in power-down. */
+	regmap_update_bits(cmpnt->regmap, MT6351_AUDIO_TOP_CON0,
+			   0xc000, 0x0000);
 	/* Disable CLKSQ 26MHz */
 	regmap_update_bits(cmpnt->regmap, MT6351_TOP_CLKSQ, 0x0001, 0x0);
 	/* disable AUDGLB */
@@ -1421,6 +1514,10 @@ static int mt6351_codec_init_reg(struct snd_soc_component *cmpnt)
 	/* [5] = 1, disable LO buffer left short circuit protection */
 	regmap_update_bits(cmpnt->regmap, MT6351_AUDDEC_ANA_CON3,
 			   0x20, 0x20);
+	/* Audio pad output control: AUD_DAT_MISO (bits4:7) needs the
+	 * stock 0xe driving strength for the PMIC -> AFE uplink data. */
+	regmap_update_bits(cmpnt->regmap, MT6351_DRV_CON2,
+			   0x00f0, 0x00e0);
 	/* Reverse the PMIC clock*/
 	regmap_update_bits(cmpnt->regmap, MT6351_AFE_PMIC_NEWIF_CFG2,
 			   0x8000, 0x8000);
@@ -1462,7 +1559,11 @@ static int mt6351_codec_driver_probe(struct platform_device *pdev)
 
 	priv->dev = &pdev->dev;
 
-	priv->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	/* mt6351-sound — MFD-ячейка внутри mt6351, а сам PMIC — ребёнок
+	 * pwrap, на устройстве которого создан regmap. */
+	if (!pdev->dev.parent || !pdev->dev.parent->parent)
+		return -ENODEV;
+	priv->regmap = dev_get_regmap(pdev->dev.parent->parent, NULL);
 	if (!priv->regmap)
 		return -ENODEV;
 

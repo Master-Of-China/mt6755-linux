@@ -61,6 +61,8 @@
 #define MT6351_TOP_CLKSQ_SET       0x029C
 #define MT6351_TOP_CLKSQ_CLR       0x029E
 
+#define MT6351_DRV_CON2            0x0230
+
 #define MT6351_ZCD_CON0            0x0800
 #define MT6351_ZCD_CON1            0x0802
 #define MT6351_ZCD_CON2            0x0804
