@@ -6,6 +6,7 @@
  *   ccmni0: tx q3 ch 22, rx q3 ch 20
  *   ccmni1: tx q3 ch 26, rx q4 ch 24
  *   ccmni2: tx q5 ch 30, rx q5 ch 28
+ *   ccmni4: tx q5 ch 76, rx q5 ch 74   (IMS PDN interface id 4)
  * MTU 1500.  The modem exchanges raw IP packets preceded by the 16-byte
  * CCCI header; the stack sees Ethernet devices, so RX rebuilds a fake
  * Ethernet header exactly like port_net.c does.
@@ -27,8 +28,9 @@ extern u32 md1_cldma_seq_word(unsigned int ch);
 
 #define MD1_CCMNI_MTU		1500
 #define MD1_CCCI_HDR_LEN	16
-#define MD1_CCMNI_NUM		3
+#define MD1_CCMNI_NUM		4
 #define MD1_CCMNI_TXQ_MAX	1024
+#define MD1_CCMNI_RXQ_NUM	7
 
 struct md1_ccmni_desc {
 	const char *name;
@@ -42,6 +44,7 @@ static const struct md1_ccmni_desc md1_ccmni_desc[MD1_CCMNI_NUM] = {
 	{ "ccmni0", 3, 3, 22, 20 },
 	{ "ccmni1", 3, 4, 26, 24 },
 	{ "ccmni2", 5, 5, 30, 28 },
+	{ "ccmni4", 5, 5, 76, 74 },
 };
 
 struct md1_ccmni {
@@ -117,28 +120,58 @@ static netdev_tx_t md1_ccmni_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+static struct net_device *md1_ccmni_devs[MD1_CCMNI_NUM];
+
+/* Several CCMNI netdevs can share one CLDMA RX queue (e.g. ccmni2 and
+ * ccmni4 both use queue 5); demultiplex by the CCCI header channel. */
 static void md1_ccmni_rx(struct sk_buff *skb, void *priv)
 {
-	struct md1_ccmni *cn = priv;
-	struct net_device *dev = cn->dev;
+	unsigned int queue = (unsigned int)(uintptr_t)priv;
 	u32 *w = (u32 *)skb->data;
+	u16 ch;
+	struct md1_ccmni *cn = NULL;
+	struct net_device *dev = NULL;
 	struct ethhdr *eth;
 	u8 ver;
 	u8 *ehdr;
+	int i;
 
-	if (skb->len < MD1_CCCI_HDR_LEN + 20)
-		goto drop_short;
-	if ((w[2] & 0xffff) != cn->desc->rx_ch)
-		goto drop_ch;
+	if (skb->len < MD1_CCCI_HDR_LEN + 20) {
+		pr_info_ratelimited("md1_ccmni: q%u rx short len=%u\n",
+				    queue, skb->len);
+		goto drop;
+	}
+	ch = w[2] & 0xffff;
+	for (i = 0; i < MD1_CCMNI_NUM; i++) {
+		if (!md1_ccmni_devs[i])
+			continue;
+		cn = netdev_priv(md1_ccmni_devs[i]);
+		if (cn->desc->rxq == queue && cn->desc->rx_ch == ch) {
+			dev = md1_ccmni_devs[i];
+			break;
+		}
+		cn = NULL;
+	}
+	if (!cn) {
+		pr_info_ratelimited("md1_ccmni: q%u rx no if for ch=%u len=%u\n",
+				    queue, ch, skb->len);
+		goto drop;
+	}
 
 	skb_pull(skb, MD1_CCCI_HDR_LEN);
 	ver = skb->data[0] >> 4;
-	if (ver != 4 && ver != 6)
-		goto drop_ver;
+	if (ver != 4 && ver != 6) {
+		dev->stats.rx_dropped++;
+		pr_info_ratelimited("md1_ccmni: %s rx bad ip ver=%u len=%u\n",
+				    dev->name, ver, skb->len);
+		goto drop;
+	}
 
 	if (skb_headroom(skb) < ETH_HLEN &&
-	    pskb_expand_head(skb, ETH_HLEN, 0, GFP_ATOMIC))
+	    pskb_expand_head(skb, ETH_HLEN, 0, GFP_ATOMIC)) {
+		dev->stats.rx_dropped++;
 		goto drop;
+	}
 
 	/* Like port_net.c/ccmni.c: keep skb->data on the IP header and
 	 * only build the fake Ethernet header in the headroom. */
@@ -157,21 +190,6 @@ static void md1_ccmni_rx(struct sk_buff *skb, void *priv)
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += skb->len;
 	return;
-drop_short:
-	dev->stats.rx_dropped++;
-	pr_info_ratelimited("md1_ccmni: %s rx short len=%u\n",
-			    dev->name, skb->len);
-	goto drop;
-drop_ch:
-	dev->stats.rx_dropped++;
-	pr_info_ratelimited("md1_ccmni: %s rx bad ch=0x%x want=%u len=%u\n",
-			    dev->name, w[2] & 0xffff, cn->desc->rx_ch,
-			    skb->len);
-	goto drop;
-drop_ver:
-	dev->stats.rx_dropped++;
-	pr_info_ratelimited("md1_ccmni: %s rx bad ip ver=%u len=%u\n",
-			    dev->name, ver, skb->len);
 drop:
 	dev_kfree_skb(skb);
 }
@@ -180,10 +198,9 @@ static const struct net_device_ops md1_ccmni_ops = {
 	.ndo_start_xmit = md1_ccmni_xmit,
 };
 
-static struct net_device *md1_ccmni_devs[MD1_CCMNI_NUM];
-
 static void md1_ccmni_free(int n)
 {
+	bool unreg[MD1_CCMNI_RXQ_NUM] = {};
 	int i;
 
 	for (i = 0; i < n; i++) {
@@ -197,7 +214,10 @@ static void md1_ccmni_free(int n)
 
 			cancel_work_sync(&cn->tx_work);
 			skb_queue_purge(&cn->txq);
-			md1_cldma_unregister_rx(cn->desc->rxq);
+			if (!unreg[cn->desc->rxq]) {
+				unreg[cn->desc->rxq] = true;
+				md1_cldma_unregister_rx(cn->desc->rxq);
+			}
 		}
 		free_netdev(dev);
 		md1_ccmni_devs[i] = NULL;
@@ -206,6 +226,7 @@ static void md1_ccmni_free(int n)
 
 static int __init md1_ccmni_init(void)
 {
+	bool rx_reg[MD1_CCMNI_RXQ_NUM] = {};
 	int i;
 
 	for (i = 0; i < MD1_CCMNI_NUM; i++) {
@@ -235,20 +256,24 @@ static int __init md1_ccmni_init(void)
 		dev->netdev_ops = &md1_ccmni_ops;
 		eth_hw_addr_random(dev);
 
-		ret = md1_cldma_register_rx(d->rxq, md1_ccmni_rx, cn);
-		if (ret) {
-			free_netdev(dev);
-			md1_ccmni_free(i);
-			return ret;
-		}
-		ret = register_netdev(dev);
-		if (ret) {
-			md1_cldma_unregister_rx(d->rxq);
-			free_netdev(dev);
-			md1_ccmni_free(i);
-			return ret;
+		if (!rx_reg[d->rxq]) {
+			ret = md1_cldma_register_rx(d->rxq, md1_ccmni_rx,
+						    (void *)(uintptr_t)d->rxq);
+			if (ret) {
+				free_netdev(dev);
+				md1_ccmni_free(i);
+				return ret;
+			}
+			rx_reg[d->rxq] = true;
 		}
 		md1_ccmni_devs[i] = dev;
+		ret = register_netdev(dev);
+		if (ret) {
+			md1_ccmni_devs[i] = NULL;
+			free_netdev(dev);
+			md1_ccmni_free(i);
+			return ret;
+		}
 		pr_info("md1_ccmni: %s ready (tx q%d ch %d / rx q%d ch %d)\n",
 			d->name, d->txq, d->tx_ch, d->rxq, d->rx_ch);
 	}
