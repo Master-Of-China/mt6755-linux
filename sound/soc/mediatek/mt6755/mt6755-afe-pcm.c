@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
+#include <sound/pcm_params.h>
 
 #include "mt6755-afe-common.h"
 #include "mt6755-afe-clk.h"
@@ -172,6 +173,94 @@ static int mt6755_irq_fs(struct snd_pcm_substream *substream, unsigned int rate)
 			 SNDRV_PCM_FMTBIT_S24_LE |\
 			 SNDRV_PCM_FMTBIT_S32_LE)
 
+/* On MT6755 the per-sample fetch width and the 24-bit output connection
+ * are configured in AFE_MEMIF_PBUF_SIZE and AFE_CONN_24BIT (vendor
+ * SetMemIfFetchFormatPerSample/SetoutputConnectionFormat), not in the
+ * generic HD mode registers.  Without this, an S32_LE capture stream gets
+ * packed 16-bit stereo halves instead of proper 32-bit samples. */
+static int mt6755_afe_fe_hw_params(struct snd_pcm_substream *substream,
+				   struct snd_pcm_hw_params *params,
+				   struct snd_soc_dai *dai)
+{
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	snd_pcm_format_t fmt = params_format(params);
+	int id = asoc_rtd_to_cpu(rtd, 0)->id;
+	unsigned int fetch_fmt = 0;
+	bool conn24 = false;
+	int ret;
+
+	/* AFE_MEMIF_PBUF_SIZE fetch format values from the vendor driver:
+	 * 1 = 24-bit data right-aligned (S24_LE in a 32-bit container),
+	 * 3 = 24-bit data left-aligned (S32_LE full-scale).  This gives
+	 * proper S32 samples (rather than packed 16-bit stereo halves) and
+	 * lets ACP/PipeWire probe the capture PCMs as S32_LE. */
+	if (fmt == SNDRV_PCM_FORMAT_S32_LE ||
+	    fmt == SNDRV_PCM_FORMAT_U32_LE) {
+		fetch_fmt = 3;
+		conn24 = true;
+	} else if (fmt == SNDRV_PCM_FORMAT_S24_LE ||
+		   fmt == SNDRV_PCM_FORMAT_U24_LE) {
+		fetch_fmt = 1;
+		conn24 = true;
+	}
+
+	ret = mtk_afe_fe_hw_params(substream, params, dai);
+	if (ret)
+		return ret;
+
+	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
+		return 0;
+
+	switch (id) {
+	case MT6755_MEMIF_VUL:
+		/* VUL/UL3 -> outputs O09/O10 */
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x00c00000, fetch_fmt << 22);
+		regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+				   BIT(9) | BIT(10),
+				   conn24 ? BIT(9) | BIT(10) : 0);
+		break;
+	case MT6755_MEMIF_VUL12:
+		/* VUL_DATA2/UL1 -> outputs O21/O22 */
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x0000c000, fetch_fmt << 14);
+		regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+				   BIT(21) | BIT(22),
+				   conn24 ? BIT(21) | BIT(22) : 0);
+		break;
+	case MT6755_MEMIF_AWB:
+		/* AWB/UL2 -> outputs O05/O06 */
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x00300000, fetch_fmt << 20);
+		regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+				   BIT(5) | BIT(6),
+				   conn24 ? BIT(5) | BIT(6) : 0);
+		break;
+	case MT6755_MEMIF_DAI:
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x03000000, fetch_fmt << 24);
+		break;
+	case MT6755_MEMIF_MOD_DAI:
+		regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+				   0x0c000000, fetch_fmt << 26);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+static const struct snd_soc_dai_ops mt6755_afe_fe_ops = {
+	.startup	= mtk_afe_fe_startup,
+	.shutdown	= mtk_afe_fe_shutdown,
+	.hw_params	= mt6755_afe_fe_hw_params,
+	.hw_free	= mtk_afe_fe_hw_free,
+	.prepare	= mtk_afe_fe_prepare,
+	.trigger	= mtk_afe_fe_trigger,
+};
+
 static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 	/* FE DAIs: memory intefaces to CPU */
 	{
@@ -220,7 +309,7 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6755_afe_fe_ops,
 	},
 	{
 		.name = "UL2",
@@ -232,7 +321,7 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6755_afe_fe_ops,
 	},
 	{
 		.name = "UL3",
@@ -244,7 +333,7 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6755_afe_fe_ops,
 	},
 	{
 		.name = "UL_MONO_1",
@@ -256,7 +345,7 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6755_afe_fe_ops,
 	},
 	{
 		.name = "UL_MONO_2",
@@ -268,7 +357,7 @@ static struct snd_soc_dai_driver mt6755_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6755_afe_fe_ops,
 	},
 };
 
@@ -407,6 +496,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = DL1_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL1_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL1_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -424,6 +515,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = DL2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -441,6 +534,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = DL3_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL3_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL3_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -458,6 +553,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = VUL_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -475,6 +572,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = AWB_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = AWB_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = AWB_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -492,6 +591,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = VUL_DATA2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL_DATA2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL_DATA2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -509,6 +610,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = DAI_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DAI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DAI_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -526,6 +629,8 @@ static const struct mtk_base_memif_data memif_data[MT6755_MEMIF_NUM] = {
 		.enable_shift = MOD_DAI_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = MOD_DAI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = MOD_DAI_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
