@@ -26,13 +26,15 @@
 #include "mt8365-mmsys.h"
 
 /*
- * Validated on the M5 Note: runtime PM is enabled from the first CRTC
- * enable, so the DIS domain powers off only after the display pipeline is
- * stopped and is restored on the next enable.
+ * Runtime PM is enabled from the first CRTC enable, so the DIS domain
+ * powers off only after the display pipeline is stopped.  Keep it off by
+ * default: on the M5 Note the current gate/save-restore path leaves the
+ * panel black when the compositor starts, so this remains opt-in until the
+ * full display state restore is implemented.
  */
-static bool disp_power_rpm = true;
+static bool disp_power_rpm;
 module_param(disp_power_rpm, bool, 0644);
-MODULE_PARM_DESC(disp_power_rpm, "Allow mmsys runtime PM to gate the DIS power domain (default on)");
+MODULE_PARM_DESC(disp_power_rpm, "Allow mmsys runtime PM to gate the DIS power domain (default off)");
 
 #define MMSYS_SW_RESET_PER_REG 32
 
