@@ -1047,6 +1047,11 @@ static int mt_adc_right_event(struct snd_soc_dapm_widget *w,
  * does not land in the first captured samples.  DAPM's POST widget runs
  * at the end of the power-up sequence, still inside prepare, before the
  * DMA stream is started. */
+static unsigned int capture_settle_ms = 150;
+module_param(capture_settle_ms, uint, 0644);
+MODULE_PARM_DESC(capture_settle_ms,
+		 "Delay in ms after analog capture power-up before starting DMA (default 150)");
+
 static int mt_post_event(struct snd_soc_dapm_widget *w,
 			 struct snd_kcontrol *kcontrol,
 			 int event)
@@ -1058,7 +1063,8 @@ static int mt_post_event(struct snd_soc_dapm_widget *w,
 		return 0;
 
 	priv->capture_settle_pending = false;
-	msleep(600);
+	if (capture_settle_ms)
+		msleep(capture_settle_ms);
 
 	return 0;
 }
