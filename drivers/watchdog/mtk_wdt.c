@@ -49,7 +49,7 @@
 #define WDT_MODE_EXT_POL_HIGH	(1 << 1)
 #define WDT_MODE_EXRST_EN	(1 << 2)
 #define WDT_MODE_IRQ_EN		(1 << 3)
-#define WDT_MODE_AUTO_START	(1 << 4)
+#define WDT_MODE_AUTO_RESTART	(1 << 4) /* vendor: bypass power key */
 #define WDT_MODE_DUAL_EN	(1 << 6)
 #define WDT_MODE_CNT_SEL	(1 << 8)
 #define WDT_MODE_KEY		0x22000000
@@ -199,8 +199,17 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 
 	wdt_base = mtk_wdt->wdt_base;
 
-	/* LK leaves IRQ/DUAL mode set, clear it so that SWRST resets */
-	writel(0x22000004, wdt_base + WDT_MODE);
+	/*
+	 * LK leaves IRQ/DUAL mode set, clear it so that SWRST resets.
+	 * Bit 4 is WDT_MODE_AUTO_RESTART ("bypass power key"): the vendor
+	 * wdt_arch_reset() sets it for machine_restart() (mode != 0), and
+	 * the preloader only reports boot_reason=4 (wdt_by_pass_pwk) when
+	 * it is set.  Without it a warm reset with no VBUS/charger ends as
+	 * a plain WDT reset (boot_reason=3) and the PMIC does not power
+	 * the phone back up until POWER is pressed or a cable is plugged.
+	 */
+	writel(WDT_MODE_KEY | WDT_MODE_EXRST_EN | WDT_MODE_AUTO_RESTART,
+	       wdt_base + WDT_MODE);
 	while (1) {
 		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
 		mdelay(5);
