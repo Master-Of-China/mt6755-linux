@@ -86,6 +86,7 @@ struct mt6351_bat {
     s32 car_prev;       /* CAR на предыдущем опросе (для дельт) */
     bool car_prev_valid;
     int last_pct;
+    int ui_pct;         /* отображаемый % от socd; -1 = авто (pseudo-маппинг) */
     int rest_count;     /* подряд идущие "покойные" опросы */
     int full_count;     /* подряд идущие подтверждения терминации */
     ktime_t last_ts;
@@ -102,12 +103,21 @@ static int charge_full_mah = 4000;
 module_param(charge_full_mah, int, 0644);
 MODULE_PARM_DESC(charge_full_mah, "battery full capacity, mAh (default 4000)");
 
-/* Только для read-only телеметрии car_uah; на SOC не влияет.
- * Vendor m681: 118. Оставляем 100, чтобы сравнить CAR с нашим током без
- * заранее навязанной калибровки. */
-static int car_tune_value = 100;
+/* Масштаб CAR. Вендорские конфиги m681: CAR_TUNE_VALUE=112 (R_FG=10).
+ * Подтверждено полным циклом 05.12; socd тоже выставляет 112 при старте. */
+static int car_tune_value = 112;
 module_param(car_tune_value, int, 0644);
-MODULE_PARM_DESC(car_tune_value, "CAR telemetry tune, percent (vendor m681: 118; default 100)");
+MODULE_PARM_DESC(car_tune_value, "CAR tune, percent (vendor m681: 112; default 112)");
+
+/* Стоковый pseudo-маппинг показа процентов (libfgauge.so: 2..95 -> 0..100%).
+ * Применяется в CAPACITY, когда userspace (socd) не задал ui_pct явно.
+ * Нужен, в частности, в KPOC/initramfs, где socd не работает. */
+static int pseudo1 = 2;
+module_param(pseudo1, int, 0644);
+MODULE_PARM_DESC(pseudo1, "display pseudo map low SOC, % (stock: 2)");
+static int pseudo100 = 95;
+module_param(pseudo100, int, 0644);
+MODULE_PARM_DESC(pseudo100, "display pseudo map high SOC, % (stock: 95)");
 
 /* Таблица разряда литий-ионной батареи (напряжение → процент) */
 struct v2p_entry {
@@ -158,6 +168,36 @@ static int mt6351_v2p(int mv)
     }
     return 0;
 }
+/* Pseudo-маппинг дисплея как в стоковом libfgauge.so:
+ * round(100*(soc-pseudo1)/(pseudo100-pseudo1)), крайние точки 0/100.
+ * Если pseudo100 <= pseudo1 — маппинг выключен (линейный SOC). */
+static int mt6351_pseudo_pct(int soc)
+{
+    int p1 = pseudo1, p100 = pseudo100, span;
+
+    if (soc < 0)
+        soc = 0;
+    if (soc > 100)
+        soc = 100;
+    if (p100 <= p1)
+        return soc;
+    if (soc <= p1)
+        return 0;
+    if (soc >= p100)
+        return 100;
+    span = p100 - p1;
+    return (100 * (soc - p1) + span / 2) / span;
+}
+
+/* Итоговый процент для CAPACITY: явный ui_pct от socd (сглаженный),
+ * иначе авто-pseudo от линейного cached_pct (KPOC/без socd). */
+static int mt6351_ui_pct(struct mt6351_bat *bat)
+{
+    if (bat->ui_pct >= 0 && bat->ui_pct <= 100)
+        return bat->ui_pct;
+    return mt6351_pseudo_pct(bat->cached_pct);
+}
+
 static int mt6351_auxadc_init(struct mt6351_bat *bat)
 {
     int ret;
@@ -488,6 +528,7 @@ static void mt6351_bat_poll(struct work_struct *work)
         bat->full_count++;
         if (bat->full_count >= 3) {
             bat->charge_uah = MT6351_BAT_CHARGE_FULL;
+            bat->ui_pct = -1;   /* авто -> pseudo(100) = 100% */
             bat->full_count = 0;
         }
         bat->rest_count = 0;
@@ -510,14 +551,15 @@ static void mt6351_bat_poll(struct work_struct *work)
         bat->rest_count = 0;
     }
 
-    pct = (int)div64_s64(bat->charge_uah * 100, MT6351_BAT_CHARGE_FULL);
-    bat->cached_pct = pct;
+    bat->cached_pct = (int)div64_s64(bat->charge_uah * 100,
+                                     MT6351_BAT_CHARGE_FULL);
+    pct = mt6351_ui_pct(bat);
     mutex_unlock(&bat->lock);
 
     if (status != bat->last_status) {
         bat->last_status = status;
         power_supply_changed(bat->psy);
-    } else if (abs(pct - bat->last_pct) >= 1) {
+    } else if (pct != bat->last_pct) {
         power_supply_changed(bat->psy);
     }
     bat->last_pct = pct;
@@ -557,9 +599,9 @@ static int mt6351_bat_get_prop(struct power_supply *psy,
         break;
 
         case POWER_SUPPLY_PROP_CAPACITY:
-            /* SOC из кулон-счёта — гладкий, не прыгает при подключении заряда.
-             * Напряжение участвует только через OCV-якорь в покое (poll). */
-            val->intval = bat->cached_pct;
+            /* Показ: ui_pct от socd (сглаженный pseudo) либо авто-pseudo
+             * от кулон-счёта. Напряжение участвует только через OCV-якорь. */
+            val->intval = mt6351_ui_pct(bat);
             break;
         case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
         case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -642,6 +684,50 @@ static ssize_t charge_uah_store(struct device *dev,
     return count;
 }
 static DEVICE_ATTR_RW(charge_uah);
+
+/* Отображаемый процент: -1 = авто (pseudo-маппинг от charge_uah),
+ * 0..100 = явное значение от socd (сглаженный UI_SOC2 как в стоке). */
+static ssize_t ui_pct_show(struct device *dev,
+                           struct device_attribute *attr, char *buf)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    int v;
+
+    if (!bat)
+        return -ENODEV;
+    mutex_lock(&bat->lock);
+    v = bat->ui_pct;
+    mutex_unlock(&bat->lock);
+    return sprintf(buf, "%d\n", v);
+}
+
+static ssize_t ui_pct_store(struct device *dev,
+                            struct device_attribute *attr,
+                            const char *buf, size_t count)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    int v, ret;
+    bool changed = false;
+
+    if (!bat)
+        return -ENODEV;
+    ret = kstrtoint(buf, 10, &v);
+    if (ret)
+        return ret;
+    if (v < -1 || v > 100)
+        return -EINVAL;
+    mutex_lock(&bat->lock);
+    if (bat->ui_pct != v) {
+        bat->ui_pct = v;
+        bat->last_pct = mt6351_ui_pct(bat);
+        changed = true;
+    }
+    mutex_unlock(&bat->lock);
+    if (changed && bat->psy)
+        power_supply_changed(bat->psy);
+    return count;
+}
+static DEVICE_ATTR_RW(ui_pct);
 
 /* Read-only CAR telemetry. car_raw — в сырых 17-бит единицах (знак уже
  * раскодирован), car_uah — вендорский пересчёт для удобства, car_regs —
@@ -738,8 +824,10 @@ static int mt6351_bat_probe(struct platform_device *pdev)
     } else {
         bat->charge_uah = MT6351_BAT_CHARGE_FULL / 2;
     }
-    bat->last_pct = bat->cached_pct =
-        (int)div64_s64(bat->charge_uah * 100, MT6351_BAT_CHARGE_FULL);
+    bat->cached_pct = (int)div64_s64(bat->charge_uah * 100,
+                                     MT6351_BAT_CHARGE_FULL);
+    bat->ui_pct = -1;
+    bat->last_pct = mt6351_ui_pct(bat);
     bat->fg_ua = 0;
     bat->rest_count = 0;
     bat->last_ts = ktime_get();
@@ -752,6 +840,8 @@ static int mt6351_bat_probe(struct platform_device *pdev)
     ret = device_create_file(&pdev->dev, &dev_attr_charge_uah);
     if (ret)
         dev_warn(&pdev->dev, "charge_uah attr failed: %d\n", ret);
+    if (device_create_file(&pdev->dev, &dev_attr_ui_pct))
+        dev_warn(&pdev->dev, "ui_pct attr failed\n");
     if (device_create_file(&pdev->dev, &dev_attr_car_raw) ||
         device_create_file(&pdev->dev, &dev_attr_car_uah) ||
         device_create_file(&pdev->dev, &dev_attr_car_regs))
@@ -767,6 +857,7 @@ static int mt6351_bat_remove(struct platform_device *pdev)
 
     cancel_delayed_work_sync(&bat->poll_work);
     device_remove_file(&pdev->dev, &dev_attr_charge_uah);
+    device_remove_file(&pdev->dev, &dev_attr_ui_pct);
     device_remove_file(&pdev->dev, &dev_attr_car_raw);
     device_remove_file(&pdev->dev, &dev_attr_car_uah);
     device_remove_file(&pdev->dev, &dev_attr_car_regs);
