@@ -8,19 +8,24 @@
  * hang.
  *
  * The big cluster exposes 286..1807 MHz using the vendor posdiv table
- * (allow_posdiv defaults to on).  1027 MHz is deliberately skipped: its
- * vendor posdiv=2 OPP needs a 2054 MHz VCO, which this PLL rejects.
+ * (allow_posdiv defaults to on).  1027 MHz uses posdiv=1 (VCO 1027 MHz)
+ * instead of the vendor FY posdiv=2 entry (VCO 2054 MHz); see the OPP
+ * table below.
  *
  * Voltage scaling (VPROC on the MT6311 extbuck and VSRAM on the MT6351)
- * is on by default.  It follows the vendor FY table, but never raises the
- * rail above the voltage the bootloader left (this board boots 1807 MHz
- * at 1000 mV even though the FY table says 1150 mV), and never goes below
- * volt_min_uv (800 mV, the FY minimum for 286/156 MHz).
+ * is on by default.  It follows the stock-measured per-device table, but
+ * never raises the rail above the voltage the bootloader left (this board
+ * boots 1807 MHz at 1000 mV), and never goes below volt_min_uv (800 mV,
+ * the FY minimum for 286/156 MHz).
  *
- * The OPP voltage table is the vendor FY baseline. The bootloader may have
- * applied a chip-specific PTP-OD table (this board boots 1807 MHz at
- * 1000 mV), so enabling volt_scaling blindly can raise the rail. Validate
- * with volt_test_uv before turning it on.
+ * The OPP voltage table is the live per-device table read from stock
+ * Android (Flyme 7.1.0.0G) on this board via
+ * /proc/cpufreq/MT_CPU_DVFS_LITTLE or MT_CPU_DVFS_BIG cpufreq_oppidx.
+ * It already includes the chip-specific PTP-OD trim and is lower than
+ * (for example 1037.5 mV vs 1150 mV at 1001 MHz, 1043.75 vs 1150 mV at
+ * 1807 MHz).  volt_max_uv defaults to the bootloader VPROC (1000 mV on
+ * this board), so the rail still never rises above the known-good boot
+ * value; only the mid/low OPPs actually move down relative to FY.
  */
 
 #include <linux/bits.h>
@@ -117,32 +122,32 @@ struct mt6755_opp {
 	unsigned int volt_uv;
 };
 
-/* Vendor FP(khz, pos, clk, cci) tables. */
+/* OPP tables: FP(khz, pos, clk, cci) from vendor, voltages measured on stock. */
 static const struct mt6755_opp mt6755_opps[2][8] = {
 	[MT6755_DVFS_CLUSTER_LL] = {
-		{ 1001000, 2, 1, 2, 1150000 },
-		{  910000, 2, 1, 2, 1112500 },
-		{  819000, 2, 1, 2, 1075000 },
-		{  689000, 2, 1, 2, 1000000 },
-		{  598000, 2, 1, 2,  968750 },
-		{  494000, 2, 2, 4,  937500 },
-		{  338000, 2, 2, 4,  900000 },
+		{ 1001000, 2, 1, 2, 1031250 },
+		{  910000, 2, 1, 2, 1006250 },
+		{  819000, 2, 1, 2,  981250 },
+		{  689000, 2, 1, 2,  943750 },
+		{  598000, 2, 1, 2,  912500 },
+		{  494000, 2, 2, 4,  881250 },
+		{  338000, 2, 2, 4,  837500 },
 		{  156000, 2, 4, 6,  800000 },
 	},
 	[MT6755_DVFS_CLUSTER_L] = {
-		{ 1807000, 1, 1, 2, 1150000 },
-		{ 1651000, 1, 1, 2, 1112500 },
-		{ 1495000, 1, 1, 2, 1075000 },
-		{ 1196000, 1, 1, 2, 1000000 },
+		{ 1807000, 1, 1, 2, 1043750 },
+		{ 1651000, 1, 1, 2, 1012500 },
+		{ 1495000, 1, 1, 2,  981250 },
+		{ 1196000, 1, 1, 2,  925000 },
 		/*
-		 * 1027 MHz is the vendor FY posdiv=2 OPP (VCO 2054 MHz), but
-		 * that VCO is above what this PLL accepts: the FHCTL MON
-		 * updates and CON1 writeback is ignored.  Keep it out of the
-		 * usable table.  posdiv=1 would need a VCO below the PLL
-		 * minimum, so there is no safe way to run 1027 MHz here.
+		 * The vendor FY table uses posdiv=2 (VCO 2054 MHz) for
+		 * 1027 MHz; that VCO does not lock on this PLL.  Running the
+		 * same OPP with posdiv=1 keeps the VCO at 1027 MHz, just above
+		 * the PLL min (PLL_DIV1_FREQ = 1001 MHz).
 		 */
-		{  871000, 2, 1, 2,  937500 },
-		{  663000, 2, 1, 2,  900000 },
+		{ 1027000, 1, 1, 2,  906250 },
+		{  871000, 2, 1, 2,  862500 },
+		{  663000, 2, 1, 2,  818750 },
 		{  286000, 2, 2, 4,  800000 },
 	},
 };
@@ -215,7 +220,7 @@ MODULE_PARM_DESC(test_freq, "One-shot posdiv test: echo <kHz> to test_cluster");
 static unsigned int num_freq(unsigned int cluster)
 {
 	if (cluster == MT6755_DVFS_CLUSTER_L)
-		return allow_posdiv ? 7 : 4;
+		return allow_posdiv ? 8 : 4;
 	return 8;
 }
 
@@ -509,8 +514,9 @@ static int rail_set_uv(unsigned int target_uv)
 		return 0;
 
 	if (target_uv > cur_uv) {
-		target_vsram = min(target_uv + VSRAM_DELTA_UV,
-				   (unsigned int)VSRAM_MAX_UV);
+		target_vsram = max(target_uv + VSRAM_DELTA_UV,
+				   (unsigned int)VSRAM_MIN_UV);
+		target_vsram = min(target_vsram, (unsigned int)VSRAM_MAX_UV);
 		ret = vsram_write_uv(target_vsram);
 		if (ret)
 			return ret;
