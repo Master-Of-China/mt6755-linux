@@ -388,6 +388,25 @@ static const struct reset_control_ops mtk_mmsys_reset_ops = {
 	.reset = mtk_mmsys_reset,
 };
 
+static void mtk_mmsys_save_cg(struct mtk_mmsys *mmsys)
+{
+	mmsys->saved_cg0 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON0);
+	mmsys->saved_cg1 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON1);
+}
+
+static void mtk_mmsys_restore_cg(struct mtk_mmsys *mmsys)
+{
+	u32 c0 = mmsys->saved_cg0 & MTK_MMSYS_DISP_CG0_MASK;
+	u32 c1 = mmsys->saved_cg1 & MTK_MMSYS_DISP_CG1_MASK;
+
+	writel(c0, mmsys->regs + MTK_MMSYS_DISP_CG_SET0);
+	writel(~c0 & MTK_MMSYS_DISP_CG0_MASK,
+	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR0);
+	writel(c1, mmsys->regs + MTK_MMSYS_DISP_CG_SET1);
+	writel(~c1 & MTK_MMSYS_DISP_CG1_MASK,
+	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR1);
+}
+
 static int mtk_mmsys_runtime_suspend(struct device *dev)
 {
 	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
@@ -406,17 +425,10 @@ static int mtk_mmsys_runtime_suspend(struct device *dev)
 	/*
 	 * Called by genpd before the DIS domain is actually powered off.
 	 * All display engines have been stopped and the panel/DSI have been
-	 * shut down by DRM by now.
-	 *
-	 * Do NOT gate the DISP clock tree here: the genpd ->power_off
-	 * callback (scpsys_power_off) asserts the TOPAXI bus protection only
-	 * after this hook returns, and the vendor order is bus-protect first,
-	 * clocks second.  Clock gating is handled by the explicit debugfs
-	 * module until a proper MT6755 clock driver exists.  We only snapshot
-	 * the working gate state so it can be restored after power-on.
+	 * shut down by DRM by now.  Snapshot the complete gate state; the
+	 * DIS power-off resets the MMSYS register block.
 	 */
-	mmsys->saved_cg0 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON0);
-	mmsys->saved_cg1 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON1);
+	mtk_mmsys_save_cg(mmsys);
 
 	return 0;
 }
@@ -424,7 +436,6 @@ static int mtk_mmsys_runtime_suspend(struct device *dev)
 static int mtk_mmsys_runtime_resume(struct device *dev)
 {
 	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
-	u32 c0, c1;
 
 	if (!mmsys)
 		return 0;
@@ -432,25 +443,42 @@ static int mtk_mmsys_runtime_resume(struct device *dev)
 	if (!mmsys->data->has_disp_power)
 		return 0;
 
-	/*
-	 * Called by genpd after the DIS domain has been powered back on.
-	 * The register block lost its state, so put the DISP clock gates back
-	 * exactly as they were when the display was still working.
-	 */
-	c0 = mmsys->saved_cg0 & MTK_MMSYS_DISP_CG0_MASK;
-	c1 = mmsys->saved_cg1 & MTK_MMSYS_DISP_CG1_MASK;
-
-	writel(c0, mmsys->regs + MTK_MMSYS_DISP_CG_SET0);
-	writel(~c0 & MTK_MMSYS_DISP_CG0_MASK,
-	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR0);
-	writel(c1, mmsys->regs + MTK_MMSYS_DISP_CG_SET1);
-	writel(~c1 & MTK_MMSYS_DISP_CG1_MASK,
-	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR1);
+	/* The register block lost its state while DIS was off. */
+	mtk_mmsys_restore_cg(mmsys);
 
 	return 0;
 }
 
+/*
+ * System suspend also powers the DIS domain off through genpd, but it does
+ * not call the runtime PM callbacks.  Save/restore the DISP gate state in
+ * the system sleep callbacks so the DSI/panel re-init on resume works.
+ * Device resume order is parent first, so mmsys restores its gates before
+ * the child mediatek-drm device resumes the panel.
+ */
+static int mtk_mmsys_suspend(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (!mmsys || !mmsys->data->has_disp_power)
+		return 0;
+	mtk_mmsys_save_cg(mmsys);
+	return 0;
+}
+
+static int mtk_mmsys_resume(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (!mmsys || !mmsys->data->has_disp_power)
+		return 0;
+	mtk_mmsys_restore_cg(mmsys);
+	return 0;
+}
+
 static const struct dev_pm_ops mtk_mmsys_pm_ops = {
+	.suspend = mtk_mmsys_suspend,
+	.resume = mtk_mmsys_resume,
 	.runtime_suspend = mtk_mmsys_runtime_suspend,
 	.runtime_resume = mtk_mmsys_runtime_resume,
 };
