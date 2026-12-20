@@ -1108,10 +1108,14 @@ static int mt_mic_bias_1_event(struct snd_soc_dapm_widget *w,
 				   0x7 << RG_AUDMICBIAS1VREF);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		/* MISBIAS1 = 1P7V */
+		/* Restore the MICBIAS1 reference set by the ACCDET block
+		 * (2.7 V low-power mode) so jack/button detection keeps
+		 * working after the headset capture path is powered down. */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON10,
-				   0x7 << RG_AUDMICBIAS1VREF,
-				   0x0 << RG_AUDMICBIAS1VREF);
+				   (0x7 << RG_AUDMICBIAS1VREF) |
+				   (0x3 << RG_AUDMICBIAS1LOWPEN),
+				   (0x7 << RG_AUDMICBIAS1VREF) |
+				   BIT(RG_AUDMICBIAS1LOWPEN));
 		break;
 	default:
 		break;

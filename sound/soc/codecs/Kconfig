@@ -2267,6 +2267,14 @@ config SND_SOC_ML26124
 config SND_SOC_MT6351
 	tristate "MediaTek MT6351 Codec"
 
+config SND_SOC_MT6351_ACCDET
+	tristate "MediaTek MT6351 ACCDET jack detection"
+	depends on SND_SOC_MT6351
+	help
+	  Accessory/jack detection and headset button support for the MT6351
+	  PMIC (ACCDET block).  Reports headset/headphone/button events
+	  through the ALSA SoC jack framework.
+
 config SND_SOC_MT6358
 	tristate "MediaTek MT6358 Codec"
 	help

@@ -120,6 +120,13 @@ static const struct resource mt6351_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(3, "homekey_r"),
 };
 
+/* MT6351 ACCDET uses hwirq 12 of INT_STATUS0 and its PMIC EINT (DCC mode)
+ * on hwirq 13. */
+static const struct resource mt6351_accdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(12, "accdet"),
+	DEFINE_RES_IRQ_NAMED(13, "accdet_eint"),
+};
+
 static const struct resource mt6397_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_PWRKEY, "powerkey"),
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_HOMEKEY, "homekey"),
@@ -213,6 +220,11 @@ static const struct mfd_cell mt6351_devs[] = {
 	}, {
 		.name = "mt6351-led",
 		.of_compatible = "mediatek,mt6351-led"
+	}, {
+		.name = "mt6351-accdet",
+		.num_resources = ARRAY_SIZE(mt6351_accdet_resources),
+		.resources = mt6351_accdet_resources,
+		.of_compatible = "mediatek,mt6351-accdet",
 	},
 };
 

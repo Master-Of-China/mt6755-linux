@@ -5,7 +5,9 @@
 // Copyright (c) 2018 MediaTek Inc.
 // Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
 
+#include <linux/input.h>
 #include <linux/module.h>
+#include <sound/jack.h>
 #include <sound/soc.h>
 
 #include "mt6755-afe-common.h"
@@ -184,6 +186,33 @@ static struct snd_soc_dai_link mt6755_mt6351_dai_links[] = {
 	},
 };
 
+static struct snd_soc_jack mt6755_mt6351_headset_jack;
+
+static int mt6755_mt6351_accdet_init(struct snd_soc_component *component)
+{
+	struct snd_soc_card *card = component->card;
+	int ret;
+
+	ret = snd_soc_card_jack_new(card, "Headset Jack",
+				    SND_JACK_HEADSET | SND_JACK_BTN_0 |
+				    SND_JACK_BTN_1 | SND_JACK_BTN_2,
+				    &mt6755_mt6351_headset_jack);
+	if (ret) {
+		dev_err(card->dev, "Headset Jack creation failed: %d\n", ret);
+		return ret;
+	}
+
+	snd_jack_set_key(mt6755_mt6351_headset_jack.jack, SND_JACK_BTN_0,
+			 KEY_PLAYPAUSE);
+	snd_jack_set_key(mt6755_mt6351_headset_jack.jack, SND_JACK_BTN_1,
+			 KEY_VOLUMEDOWN);
+	snd_jack_set_key(mt6755_mt6351_headset_jack.jack, SND_JACK_BTN_2,
+			 KEY_VOLUMEUP);
+
+	return snd_soc_component_set_jack(component,
+					  &mt6755_mt6351_headset_jack, NULL);
+}
+
 /* Внешний усилитель громкоговорителя: его DAPM-виджет DRV дёргает GPIO100
  * (one-wire mode) только когда карта connecting его в граф.
  * ASoC ищет aux-компонент по component->name (= dev_name() DT-узла
@@ -191,6 +220,10 @@ static struct snd_soc_dai_link mt6755_mt6351_dai_links[] = {
 static struct snd_soc_aux_dev mt6755_mt6351_aux_dev[] = {
 	{
 		.dlc.name = "audio-amplifier",
+	},
+	{
+		.dlc.name = "mt6351-accdet",
+		.init = mt6755_mt6351_accdet_init,
 	},
 };
 

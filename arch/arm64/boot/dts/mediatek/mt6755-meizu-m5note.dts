@@ -141,6 +141,21 @@
 			linux,keycodes = <KEY_HOME>;
 		};
 	};
+
+	/* MT6351 ACCDET headset/headphone jack detection.
+	 * Values from the stock Meizu M5 Note DTB (live.dts):
+	 *   accdet-mic-vol = 7, mic-mode = 2 (DCC low-cost mode),
+	 *   headset-mode-setting = <pwm_width pwm_thresh fall_delay rise_delay
+	 *                           debounce0 debounce1 debounce3>. */
+	mt6351_accdet: accdet {
+		compatible = "mediatek,mt6351-accdet";
+		accdet-mic-vol = <7>;
+		accdet-mic-mode = <2>;
+		accdet-plugout-debounce = <20>;
+		headset-mode-setting = <0x500 0x500 1 0x3f0 0x800 0x800 0x200>;
+		headset-three-key-threshold = <0 0x50 0xbe 0x1f4>;
+		headset-four-key-threshold = <0 0x3a 0x79 0xc0 0x1c2>;
+	};
 };
 
 /* AFE: стоковый mt_soc_dl1_pcm@11220000, прерывание GIC SPI 0x8e = 142,
