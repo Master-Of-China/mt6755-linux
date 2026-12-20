@@ -606,6 +606,104 @@ static const struct regmap_config mt6755_afe_regmap_config = {
 	.max_register = AFE_MAX_REGISTER,
 };
 
+static bool mt6755_afe_is_volatile_reg(struct device *dev, unsigned int reg)
+{
+	/* Registers with read-only status/current bits must bypass the
+	 * regcache; they are polled or read while the cache is in use. */
+	switch (reg) {
+	case AUDIO_TOP_CON0:
+	case AUDIO_TOP_CON1:
+	case AUDIO_TOP_CON3:
+	case AFE_DAC_CON0:
+	case AFE_DL1_CUR:
+	case AFE_DL2_CUR:
+	case AFE_AWB_CUR:
+	case AFE_VUL_CUR:
+	case AFE_DAI_CUR:
+	case AFE_MEMIF_MON0:
+	case AFE_MEMIF_MON1:
+	case AFE_MEMIF_MON2:
+	case AFE_MEMIF_MON4:
+	case AFE_ADDA_SRC_DEBUG_MON0:
+	case AFE_ADDA_SRC_DEBUG_MON1:
+	case AFE_DMA_MON0:
+	case AFE_DMA_MON1:
+	case AFE_SIDETONE_DEBUG:
+	case AFE_SIDETONE_MON:
+	case AFE_MRGIF_MON0:
+	case AFE_MRGIF_MON1:
+	case AFE_MRGIF_MON2:
+	case AFE_I2S_MON:
+	case AFE_MOD_DAI_CUR:
+	case AFE_VUL_D2_CUR:
+	case AFE_DL3_CUR:
+	case AFE_HDMI_CUR:
+	case AFE_IRQ3_MCU_CNT_MON:
+	case AFE_IRQ4_MCU_CNT_MON:
+	case AFE_IRQ_MCU_STATUS:
+	case AFE_IRQ_MCU_CLR:
+	case AFE_IRQ_MCU_MON2:
+	case AFE_IRQ1_MCU_CNT_MON:
+	case AFE_IRQ2_MCU_CNT_MON:
+	case AFE_IRQ1_MCU_EN_CNT_MON:
+	case AFE_IRQ5_MCU_CNT_MON:
+	case AFE_IRQ7_MCU_CNT_MON:
+	case AFE_GAIN1_CUR:
+	case AFE_GAIN2_CUR:
+	case AFE_CBIP_MON0:
+	case AFE_CBIP_SLV_MUX_MON0:
+	case AFE_CBIP_SLV_DECODER_MON0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static const struct regmap_config mt6755_afe_cache_config = {
+	.reg_bits = 32,
+	.reg_stride = 4,
+	.val_bits = 32,
+	.volatile_reg = mt6755_afe_is_volatile_reg,
+	.max_register = AFE_MAX_REGISTER,
+	.cache_type = REGCACHE_FLAT,
+};
+
+/* Populate a flat register cache with the current hardware state so that
+ * controls changed while the AFE domain is power-gated are retained and
+ * replayed when the domain is powered on again. */
+static int mt6755_afe_init_regcache(struct mtk_base_afe *afe)
+{
+	struct regmap_config cfg = mt6755_afe_cache_config;
+	struct reg_default *defs;
+	unsigned int reg, val, count = 0;
+	int ret;
+
+	defs = devm_kcalloc(afe->dev, (AFE_MAX_REGISTER / 4) + 1,
+			    sizeof(*defs), GFP_KERNEL);
+	if (!defs)
+		return -ENOMEM;
+
+	for (reg = 0; reg <= AFE_MAX_REGISTER; reg += 4) {
+		if (mt6755_afe_is_volatile_reg(afe->dev, reg))
+			continue;
+		ret = regmap_read(afe->regmap, reg, &val);
+		if (ret)
+			continue;
+		defs[count].reg = reg;
+		defs[count].def = val;
+		count++;
+	}
+
+	cfg.reg_defaults = defs;
+	cfg.num_reg_defaults = count;
+
+	ret = regmap_reinit_cache(afe->regmap, &cfg);
+	if (ret)
+		dev_err(afe->dev, "failed to initialize regcache: %d\n", ret);
+
+	return ret;
+}
+
 static irqreturn_t mt6755_afe_irq_handler(int irq_id, void *dev)
 {
 	struct mtk_base_afe *afe = dev;
@@ -657,6 +755,7 @@ static int mt6755_afe_runtime_suspend(struct device *dev)
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
 	unsigned int afe_on_retm;
 	int retry = 0;
+	int ret;
 
 	/* disable AFE */
 	regmap_update_bits(afe->regmap, AFE_DAC_CON0, AFE_ON_MASK_SFT, 0x0);
@@ -674,18 +773,19 @@ static int mt6755_afe_runtime_suspend(struct device *dev)
 	/* make sure all irq status are cleared */
 	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
 
-	return mt6755_afe_disable_clock(afe);
-}
-
-static int mt6755_afe_runtime_resume(struct device *dev)
-{
-	struct mtk_base_afe *afe = dev_get_drvdata(dev);
-	int ret;
-
-	ret = mt6755_afe_enable_clock(afe);
+	ret = mt6755_afe_disable_clock(afe);
 	if (ret)
 		return ret;
 
+	/* Keep register state in cache while the domain is powered off. */
+	regcache_cache_only(afe->regmap, true);
+	regcache_mark_dirty(afe->regmap);
+
+	return 0;
+}
+
+static void mt6755_afe_hw_init(struct mtk_base_afe *afe)
+{
 	/* irq signal to mcu only */
 	regmap_write(afe->regmap, AFE_IRQ_MCU_EN, AFE_IRQ_MCU_EN_MASK_SFT);
 
@@ -707,6 +807,30 @@ static int mt6755_afe_runtime_resume(struct device *dev)
 	regmap_update_bits(afe->regmap, AFE_DAC_CON0,
 			   AFE_ON_MASK_SFT,
 			   0x1 << AFE_ON_SFT);
+}
+
+static int mt6755_afe_runtime_resume(struct device *dev)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	int ret;
+
+	/* Allow clock-gate writes to reach hardware again before bringing
+	 * the AFE domain up. */
+	regcache_cache_only(afe->regmap, false);
+
+	ret = mt6755_afe_enable_clock(afe);
+	if (ret) {
+		regcache_cache_only(afe->regmap, true);
+		return ret;
+	}
+
+	ret = regcache_sync(afe->regmap);
+	if (ret) {
+		dev_err(afe->dev, "failed to sync AFE regcache: %d\n", ret);
+		return ret;
+	}
+
+	mt6755_afe_hw_init(afe);
 
 	return 0;
 }
@@ -788,6 +912,12 @@ static int mt6755_afe_pcm_dev_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ret = mt6755_afe_init_regcache(afe);
+	if (ret) {
+		mt6755_afe_disable_clock(afe);
+		return ret;
+	}
+
 	/* init memif */
 	afe->memif_size = MT6755_MEMIF_NUM;
 	afe->memif = devm_kcalloc(dev, afe->memif_size, sizeof(*afe->memif),
@@ -853,10 +983,13 @@ static int mt6755_afe_pcm_dev_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, afe);
 
+	/* Initialize AFE defaults while the domain is up. */
+	mt6755_afe_hw_init(afe);
+
+	pm_runtime_set_autosuspend_delay(dev, 2000);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (!pm_runtime_enabled(dev))
-		goto err_pm_disable;
-	pm_runtime_get_sync(&pdev->dev);
 
 	/* register component */
 	ret = devm_snd_soc_register_component(dev, &mt6755_afe_component,
@@ -875,10 +1008,16 @@ static int mt6755_afe_pcm_dev_probe(struct platform_device *pdev)
 		goto err_pm_disable;
 	}
 
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_autosuspend(dev);
+
 	return 0;
 
 err_pm_disable:
-	pm_runtime_disable(dev);
+	if (pm_runtime_enabled(dev))
+		pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		mt6755_afe_runtime_suspend(dev);
 
 	return ret;
 }
@@ -888,7 +1027,6 @@ static void mt6755_afe_pcm_dev_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		mt6755_afe_runtime_suspend(&pdev->dev);
-	pm_runtime_put_sync(&pdev->dev);
 }
 
 static const struct of_device_id mt6755_afe_pcm_dt_match[] = {

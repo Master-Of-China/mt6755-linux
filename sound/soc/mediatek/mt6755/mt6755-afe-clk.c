@@ -2,10 +2,10 @@
 //
 // mt6755-afe-clk.c  --  Mediatek 6755 afe clock ctrl
 //
-// The mainline MT6755 tree has no full clock controller.  For the audio
-// bring-up we power on the SYS_AUD MTCMOS domain and open the audio gates
-// directly, reproducing what the vendor CCF driver (clk-mt6755.c /
-// clk-mt6755-pg.c) does.
+// The mainline MT6755 tree has no full clock controller.  The AFE runtime
+// PM callbacks use this file to power the SYS_AUD MTCMOS domain on/off via
+// SPM and open/close the audio gates in INFRACFG and AUDIO_TOP_CON0,
+// reproducing the vendor clk-mt6755.c / clk-mt6755-pg.c sequences.
 
 #include <linux/bitops.h>
 #include <linux/delay.h>
@@ -33,14 +33,16 @@
 #define AUDIO_SRAM_PDN_ACK	GENMASK(15, 12)
 #define AUDIO_PWR_STA_MASK	BIT(24)
 
-/* INFRACFG gate registers, vendor clk-mt6755.c */
+/* INFRACFG gate registers, vendor clk-mt6755.c (set=gate off, clr=gate on) */
+#define INFRA1_CG_SET		0x0088
 #define INFRA1_CG_CLR		0x008c
+#define INFRA2_CG_SET		0x00a4
 #define INFRA2_CG_CLR		0x00a8
 #define INFRA_AUDIO_BIT		25
 #define INFRA_AUDIO_26M_BIT	4
 
 /* AUDIO_TOP_CON0 gates: bit set = clock powered down (PDN) */
-#define AUDIO_TOP_CON0_AUDIO_CG	(BIT(2) | BIT(8) | BIT(9) | \
+#define AUDIO_TOP_CON0_AUDIO_CG	(BIT(2) | BIT(6) | BIT(8) | BIT(9) | \
 				 BIT(24) | BIT(25) | BIT(26) | BIT(27))
 #define AUDIO_TOP_CON0_BUS_CK	BIT(14)
 
@@ -98,6 +100,67 @@ static int mt6755_audio_power_on(struct mt6755_afe_private *priv,
 	return 0;
 }
 
+static int mt6755_audio_power_off(struct mt6755_afe_private *priv,
+				  struct device *dev)
+{
+	struct regmap *spm = priv->spm;
+	u32 val;
+	int ret;
+
+	ret = regmap_write(spm, SPM_POWERON_CONFIG_EN,
+			   (SPM_PROJECT_CODE << 16) | 1);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(spm, SPM_AUDIO_PWR_CON, &val);
+	if (ret)
+		return ret;
+
+	if (!(val & PWR_ON_BIT))
+		return 0;
+
+	/* Vendor sequence: SRAM PDN -> ack -> isolation -> clock gate ->
+	 * reset -> power off.  The 26M audio bus gate must stay enabled
+	 * until SRAM PDN ack is back because the delay IP uses it. */
+	ret = regmap_update_bits(spm, SPM_AUDIO_PWR_CON,
+				 AUDIO_SRAM_PDN, AUDIO_SRAM_PDN);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(spm, SPM_AUDIO_PWR_CON, val,
+				       (val & AUDIO_SRAM_PDN_ACK) ==
+				       AUDIO_SRAM_PDN_ACK,
+				       10, 100000);
+	if (ret) {
+		dev_err(dev, "audio SRAM powerdown ack timeout\n");
+		return ret;
+	}
+
+	regmap_update_bits(spm, SPM_AUDIO_PWR_CON,
+			   PWR_ISO_BIT | PWR_CLK_DIS_BIT,
+			   PWR_ISO_BIT | PWR_CLK_DIS_BIT);
+	regmap_update_bits(spm, SPM_AUDIO_PWR_CON, PWR_RST_B_BIT, 0);
+	regmap_update_bits(spm, SPM_AUDIO_PWR_CON,
+			   PWR_ON_BIT | PWR_ON_2ND_BIT, 0);
+
+	ret = regmap_read_poll_timeout(spm, SPM_PWR_STATUS, val,
+				       !(val & AUDIO_PWR_STA_MASK),
+				       10, 100000);
+	if (ret) {
+		dev_err(dev, "audio power off status timeout\n");
+		return ret;
+	}
+	ret = regmap_read_poll_timeout(spm, SPM_PWR_STATUS_2ND, val,
+				       !(val & AUDIO_PWR_STA_MASK),
+				       10, 100000);
+	if (ret) {
+		dev_err(dev, "audio power off status 2nd timeout\n");
+		return ret;
+	}
+
+	return 0;
+}
+
 static int mt6755_afe_gates_on(struct mtk_base_afe *afe)
 {
 	struct mt6755_afe_private *priv = afe->platform_priv;
@@ -126,12 +189,19 @@ static int mt6755_afe_gates_on(struct mtk_base_afe *afe)
 	return 0;
 }
 
+static int mt6755_afe_gates_off(struct mtk_base_afe *afe)
+{
+	/* Stop all AFE audio clocks while the bus clock is still running. */
+	return regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+				  AUDIO_TOP_CON0_AUDIO_CG,
+				  AUDIO_TOP_CON0_AUDIO_CG);
+}
+
 int mt6755_init_clock(struct mtk_base_afe *afe)
 {
 	struct mt6755_afe_private *priv = afe->platform_priv;
 	struct device *dev = afe->dev;
 	struct regmap *spm, *infracfg;
-	int ret;
 
 	spm = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,spm");
 	if (IS_ERR(spm)) {
@@ -149,30 +219,63 @@ int mt6755_init_clock(struct mtk_base_afe *afe)
 	priv->spm = spm;
 	priv->infracfg = infracfg;
 
-	ret = mt6755_audio_power_on(priv, dev);
-	if (ret)
-		return ret;
-
-	/* Give the newly powered audio subsystem a moment before touching
-	 * its registers. */
-	usleep_range(1000, 2000);
-
-	return mt6755_afe_gates_on(afe);
+	return mt6755_afe_enable_clock(afe);
 }
 
 int mt6755_afe_enable_clock(struct mtk_base_afe *afe)
 {
 	struct mt6755_afe_private *priv = afe->platform_priv;
+	int ret;
 
 	if (!priv->spm || !priv->infracfg)
 		return -EINVAL;
 
-	return mt6755_audio_power_on(priv, afe->dev);
+	/* f_f26M_aud_ck is needed by the SPM SRAM powerdown delay IP, so
+	 * keep the 26M bus gate open across both power on and power off. */
+	regmap_write(priv->infracfg, INFRA2_CG_CLR,
+		     BIT(INFRA_AUDIO_26M_BIT));
+
+	ret = mt6755_audio_power_on(priv, afe->dev);
+	if (ret) {
+		regmap_write(priv->infracfg, INFRA2_CG_SET,
+			     BIT(INFRA_AUDIO_26M_BIT));
+		return ret;
+	}
+
+	/* Give the newly powered audio subsystem a moment before touching
+	 * its registers. */
+	usleep_range(1000, 2000);
+
+	ret = mt6755_afe_gates_on(afe);
+	if (ret) {
+		mt6755_audio_power_off(priv, afe->dev);
+		regmap_write(priv->infracfg, INFRA2_CG_SET,
+			     BIT(INFRA_AUDIO_26M_BIT));
+		return ret;
+	}
+
+	return 0;
 }
 
 int mt6755_afe_disable_clock(struct mtk_base_afe *afe)
 {
-	/* Keep audio domain and clocks running for now; proper power-down
-	 * will come together with the full MT6755 clock/power driver. */
-	return 0;
+	struct mt6755_afe_private *priv = afe->platform_priv;
+	int ret;
+
+	if (!priv->spm || !priv->infracfg)
+		return -EINVAL;
+
+	ret = mt6755_afe_gates_off(afe);
+	if (ret)
+		return ret;
+
+	/* Gate the audio bus after closing the AFE gates, then power down
+	 * SYS_AUD while the 26M bus clock is still alive. */
+	regmap_write(priv->infracfg, INFRA1_CG_SET,
+		     BIT(INFRA_AUDIO_BIT));
+	ret = mt6755_audio_power_off(priv, afe->dev);
+	regmap_write(priv->infracfg, INFRA2_CG_SET,
+		     BIT(INFRA_AUDIO_26M_BIT));
+
+	return ret;
 }
