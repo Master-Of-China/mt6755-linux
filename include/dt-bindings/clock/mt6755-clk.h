@@ -1,0 +1,54 @@
+/* SPDX-License-Identifier: (GPL-2.0+ OR BSD-2-Clause) */
+/*
+ * Device Tree clock IDs for MediaTek MT6755 audio clock subsystem.
+ */
+
+#ifndef _DT_BINDINGS_CLK_MT6755_H
+#define _DT_BINDINGS_CLK_MT6755_H
+
+/* TOPCKGEN */
+#define CLK_TOP_SYSPLL_CK	0
+#define CLK_TOP_SYSPLL1_CK	1
+#define CLK_TOP_SYSPLL1_D4	2
+#define CLK_TOP_SYSPLL1_D16	3
+#define CLK_TOP_SYSPLL3_CK	4
+#define CLK_TOP_SYSPLL3_D4	5
+#define CLK_TOP_SYSPLL4_CK	6
+#define CLK_TOP_SYSPLL4_D2	7
+#define CLK_TOP_SYSPLL4_D4	8
+#define CLK_TOP_AD_APLL1_CK	9
+#define CLK_TOP_AD_APLL2_CK	10
+#define CLK_TOP_AUDIO_SEL	11
+#define CLK_TOP_AUD_INTBUS_SEL	12
+#define CLK_TOP_AUD_1_SEL	13
+#define CLK_TOP_AUD_2_SEL	14
+#define CLK_TOP_NR_CLK		15
+
+/* APMIXED */
+#define CLK_APMIXED_MAINPLL	0
+#define CLK_APMIXED_APLL1	1
+#define CLK_APMIXED_APLL2	2
+#define CLK_APMIXED_NR_CLK	3
+
+/* INFRACFG */
+#define CLK_INFRA_AUDIO		0
+#define CLK_INFRA_AUDIO_26M_BCLK	1
+#define CLK_INFRA_NR_CLK	2
+
+/* AUDIOSYS */
+#define CLK_AUDIO_BUS		0
+#define CLK_AUDIO_AFE		1
+#define CLK_AUDIO_I2S		2
+#define CLK_AUDIO_22M		3
+#define CLK_AUDIO_24M		4
+#define CLK_AUDIO_APLL2_TUNER	5
+#define CLK_AUDIO_APLL_TUNER	6
+#define CLK_AUDIO_ADC		7
+#define CLK_AUDIO_DAC		8
+#define CLK_AUDIO_DAC_PREDIS	9
+#define CLK_AUDIO_TML		10
+#define CLK_AUDIO_APLL1_DIV0	11
+#define CLK_AUDIO_APLL2_DIV0	12
+#define CLK_AUDIO_NR_CLK	13
+
+#endif /* _DT_BINDINGS_CLK_MT6755_H */

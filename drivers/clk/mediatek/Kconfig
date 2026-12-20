@@ -1036,6 +1036,15 @@ config COMMON_CLK_MT8516_AUDSYS
 	  This driver supports MediaTek MT8516 audsys clocks.
 
 
+config COMMON_CLK_MT6755
+	tristate "Clock driver for MediaTek MT6755 audio clocks"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	default ARCH_MEDIATEK
+	help
+	  This driver supports the MediaTek MT6755 APMIXED audio PLLs,
+	  topckgen audio muxes, infracfg audio gates and audiosys gates.
+
 config MT6755_CAMCLK
 	tristate "MediaTek MT6755 camera MCLK"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

@@ -11,16 +11,19 @@
 	topckgen: syscon@10000000 {
 		compatible = "mediatek,mt6755-topckgen", "syscon";
 		reg = <0 0x10000000 0 0x1000>;
+		#clock-cells = <1>;
 	};
 
-	apmixed: syscon@10209000 {
-		compatible = "mediatek,mt6755-apmixed", "syscon";
-		reg = <0 0x10209000 0 0x1000>;
+	apmixed: syscon@1000c000 {
+		compatible = "mediatek,mt6755-apmixedsys", "syscon";
+		reg = <0 0x1000c000 0 0x1000>;
+		#clock-cells = <1>;
 	};
 
 	infracfg: syscon@10001000 {
 		compatible = "mediatek,mt6755-infracfg", "syscon";
 		reg = <0 0x10001000 0 0x1000>;
+		#clock-cells = <1>;
 	};
 
 	imgsys: syscon@15000000 {

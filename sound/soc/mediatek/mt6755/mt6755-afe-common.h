@@ -9,6 +9,7 @@
 #ifndef _MT_6755_AFE_COMMON_H_
 #define _MT_6755_AFE_COMMON_H_
 
+#include <linux/clk.h>
 #include <sound/soc.h>
 #include <linux/list.h>
 #include <linux/regmap.h>
@@ -41,13 +42,12 @@ enum {
 	MT6755_IRQ_NUM,
 };
 
-struct clk;
-struct regmap;
-
 struct mt6755_afe_private {
-	struct clk **clk;
 	struct regmap *spm;
-	struct regmap *infracfg;
+	struct clk *clk_aud26m;
+	struct clk *clk_infra_audio;
+	struct clk_bulk_data *bulk_clks;
+	int num_bulk_clks;
 };
 
 unsigned int mt6755_general_rate_transform(struct device *dev,

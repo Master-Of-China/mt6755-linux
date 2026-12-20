@@ -328,6 +328,7 @@ struct clk_hw *mtk_clk_register_pll_ops(struct mtk_clk_pll *pll,
 
 	return &pll->hw;
 }
+EXPORT_SYMBOL_GPL(mtk_clk_register_pll_ops);
 
 struct clk_hw *mtk_clk_register_pll(const struct mtk_pll_data *data,
 				    void __iomem *base)
@@ -356,6 +357,7 @@ void mtk_clk_unregister_pll(struct clk_hw *hw)
 	clk_hw_unregister(hw);
 	kfree(pll);
 }
+EXPORT_SYMBOL_GPL(mtk_clk_unregister_pll);
 
 int mtk_clk_register_plls(struct device_node *node,
 			  const struct mtk_pll_data *plls, int num_plls,

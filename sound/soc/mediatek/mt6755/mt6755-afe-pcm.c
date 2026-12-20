@@ -814,7 +814,7 @@ static int mt6755_afe_runtime_resume(struct device *dev)
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
 	int ret;
 
-	/* Allow clock-gate writes to reach hardware again before bringing
+	/* Allow AFE register writes to reach hardware again before bringing
 	 * the AFE domain up. */
 	regcache_cache_only(afe->regmap, false);
 

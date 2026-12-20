@@ -2,6 +2,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/clock/mt6755-clk.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/power/mt6755-power.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
@@ -149,16 +150,48 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+	};
+
+	audiosys: audio-controller@11220000 {
+		compatible = "mediatek,mt6755-audiosys", "syscon";
+		reg = <0 0x11220000 0 0x1000>;
+		#clock-cells = <1>;
 	};
 
 	afe: audio@11220000 {
 		compatible = "mediatek,mt6755-audio";
 		reg = <0 0x11220000 0 0x1000>;
 		interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&aud_26m_clk>;
-		clock-names = "mtkaif_26m_clk";
+		clocks = <&infracfg CLK_INFRA_AUDIO_26M_BCLK>,
+			 <&infracfg CLK_INFRA_AUDIO>,
+			 <&audiosys CLK_AUDIO_BUS>,
+			 <&audiosys CLK_AUDIO_AFE>,
+			 <&audiosys CLK_AUDIO_I2S>,
+			 <&audiosys CLK_AUDIO_22M>,
+			 <&audiosys CLK_AUDIO_24M>,
+			 <&audiosys CLK_AUDIO_APLL2_TUNER>,
+			 <&audiosys CLK_AUDIO_APLL_TUNER>,
+			 <&audiosys CLK_AUDIO_ADC>,
+			 <&audiosys CLK_AUDIO_DAC>,
+			 <&audiosys CLK_AUDIO_DAC_PREDIS>,
+			 <&audiosys CLK_AUDIO_TML>,
+			 <&aud_26m_clk>;
+		clock-names = "aud_26m_bclk",
+			      "aud_infra",
+			      "audio_bus",
+			      "audio_afe",
+			      "audio_i2s",
+			      "audio_22m",
+			      "audio_24m",
+			      "audio_apll2_tuner",
+			      "audio_apll_tuner",
+			      "audio_adc",
+			      "audio_dac",
+			      "audio_dac_predis",
+			      "audio_tml",
+			      "mtkaif_26m_clk";
 		mediatek,spm = <&scpsys>;
-		mediatek,infracfg = <&infracfg>;
 		status = "okay";
 	};
 

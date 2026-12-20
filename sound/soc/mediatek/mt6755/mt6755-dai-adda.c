@@ -159,7 +159,6 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 }
 
 enum {
-	SUPPLY_SEQ_AUD_TOP_PDN,
 	SUPPLY_SEQ_ADDA_AFE_ON,
 	SUPPLY_SEQ_ADDA_DL_ON,
 	SUPPLY_SEQ_ADDA_UL_ON,
@@ -188,17 +187,6 @@ static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
 			      UL_SRC_ON_TMP_CTL_SFT, 0,
 			      mtk_adda_ul_event,
 			      SND_SOC_DAPM_POST_PMD),
-
-	SND_SOC_DAPM_SUPPLY_S("aud_dac_clk", SUPPLY_SEQ_AUD_TOP_PDN,
-			      AUDIO_TOP_CON0, PDN_DAC_SFT, 1,
-			      NULL, 0),
-	SND_SOC_DAPM_SUPPLY_S("aud_dac_predis_clk", SUPPLY_SEQ_AUD_TOP_PDN,
-			      AUDIO_TOP_CON0, PDN_DAC_PREDIS_SFT, 1,
-			      NULL, 0),
-
-	SND_SOC_DAPM_SUPPLY_S("aud_adc_clk", SUPPLY_SEQ_AUD_TOP_PDN,
-			      AUDIO_TOP_CON0, PDN_ADC_SFT, 1,
-			      NULL, 0),
 
 	SND_SOC_DAPM_CLOCK_SUPPLY("mtkaif_26m_clk"),
 };
@@ -233,11 +221,7 @@ static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
 
 	/* clk */
 	{"ADDA Playback", NULL, "mtkaif_26m_clk"},
-	{"ADDA Playback", NULL, "aud_dac_clk"},
-	{"ADDA Playback", NULL, "aud_dac_predis_clk"},
-
 	{"ADDA Capture", NULL, "mtkaif_26m_clk"},
-	{"ADDA Capture", NULL, "aud_adc_clk"},
 };
 
 /* dai ops */
