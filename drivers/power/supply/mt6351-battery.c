@@ -747,6 +747,26 @@ static ssize_t car_raw_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(car_raw);
 
+/* On-demand fresh CAR read (bypasses the 10 s poll cache). */
+static ssize_t car_now_show(struct device *dev,
+                            struct device_attribute *attr, char *buf)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+    s32 v;
+    int ret;
+
+    if (!bat)
+        return -ENODEV;
+    mutex_lock(&bat->lock);
+    ret = mt6351_fg_read_car(bat);
+    v = bat->car_raw;
+    mutex_unlock(&bat->lock);
+    if (ret)
+        return ret;
+    return sprintf(buf, "%d\n", v);
+}
+static DEVICE_ATTR_RO(car_now);
+
 static ssize_t car_uah_show(struct device *dev,
                             struct device_attribute *attr, char *buf)
 {
@@ -844,7 +864,8 @@ static int mt6351_bat_probe(struct platform_device *pdev)
         dev_warn(&pdev->dev, "ui_pct attr failed\n");
     if (device_create_file(&pdev->dev, &dev_attr_car_raw) ||
         device_create_file(&pdev->dev, &dev_attr_car_uah) ||
-        device_create_file(&pdev->dev, &dev_attr_car_regs))
+        device_create_file(&pdev->dev, &dev_attr_car_regs) ||
+        device_create_file(&pdev->dev, &dev_attr_car_now))
         dev_warn(&pdev->dev, "CAR telemetry attrs failed\n");
 
     dev_info(&pdev->dev, "MT6351 battery (AUXADC) probed\n");
@@ -861,6 +882,7 @@ static int mt6351_bat_remove(struct platform_device *pdev)
     device_remove_file(&pdev->dev, &dev_attr_car_raw);
     device_remove_file(&pdev->dev, &dev_attr_car_uah);
     device_remove_file(&pdev->dev, &dev_attr_car_regs);
+    device_remove_file(&pdev->dev, &dev_attr_car_now);
 
     if (bat->charger)
         power_supply_put(bat->charger);
