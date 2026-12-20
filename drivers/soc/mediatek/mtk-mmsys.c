@@ -25,6 +25,15 @@
 #include "mt8195-mmsys.h"
 #include "mt8365-mmsys.h"
 
+/*
+ * Validated on the M5 Note: runtime PM is enabled from the first CRTC
+ * enable, so the DIS domain powers off only after the display pipeline is
+ * stopped and is restored on the next enable.
+ */
+static bool disp_power_rpm = true;
+module_param(disp_power_rpm, bool, 0644);
+MODULE_PARM_DESC(disp_power_rpm, "Allow mmsys runtime PM to gate the DIS power domain (default on)");
+
 #define MMSYS_SW_RESET_PER_REG 32
 
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
@@ -458,7 +467,7 @@ void mtk_mmsys_rpm_enable(struct device *dev)
 {
 	struct mtk_mmsys *mmsys;
 
-	if (!dev)
+	if (!dev || !READ_ONCE(disp_power_rpm))
 		return;
 
 	mmsys = dev_get_drvdata(dev);
