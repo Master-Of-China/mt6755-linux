@@ -10,6 +10,7 @@
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
+#include <linux/soc/mediatek/mt6755-display.h>
 
 #include <asm/barrier.h>
 
@@ -695,6 +696,7 @@ static void mtk_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
+	mt6755_cpufreq_display_active(true);
 }
 
 static void mtk_drm_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -737,6 +739,7 @@ static void mtk_drm_crtc_atomic_disable(struct drm_crtc *crtc,
 		DRM_DEV_ERROR(comp->dev, "Failed to disable power domain: %d\n", ret);
 
 	mtk_crtc->enabled = false;
+	mt6755_cpufreq_display_active(false);
 }
 
 static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,

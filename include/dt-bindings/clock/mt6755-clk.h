@@ -33,7 +33,9 @@
 /* INFRACFG */
 #define CLK_INFRA_AUDIO		0
 #define CLK_INFRA_AUDIO_26M_BCLK	1
-#define CLK_INFRA_NR_CLK	2
+#define CLK_INFRA_THERM		2
+#define CLK_INFRA_AUXADC	3
+#define CLK_INFRA_NR_CLK	4
 
 /* AUDIOSYS */
 #define CLK_AUDIO_BUS		0

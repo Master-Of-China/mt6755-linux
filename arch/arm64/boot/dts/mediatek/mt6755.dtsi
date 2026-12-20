@@ -6,6 +6,7 @@
 
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/clock/mt6755-clk.h>
 
 / {
 	topckgen: syscon@10000000 {
@@ -70,6 +71,38 @@
 		compatible = "mediatek,mt6755-ddrphy";
 		reg = <0 0x1000f000 0 0x1000>;
 	};
+
+	efuse: efuse@10206000 {
+		compatible = "mediatek,efuse";
+		reg = <0 0x10206000 0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		thermal_calibration: calib@180 {
+			reg = <0x180 0xc>;
+		};
+	};
+
+	auxadc: auxadc@11001000 {
+		compatible = "mediatek,mt6755-auxadc";
+		reg = <0 0x11001000 0 0x1000>;
+		clocks = <&infracfg CLK_INFRA_AUXADC>;
+		clock-names = "auxadc";
+	};
+
+	thermal: thermal@1100b000 {
+		#thermal-sensor-cells = <0>;
+		compatible = "mediatek,mt6755-thermal";
+		reg = <0 0x1100b000 0 0x1000>;
+		interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_INFRA_THERM>,
+			 <&infracfg CLK_INFRA_AUXADC>;
+		clock-names = "therm", "auxadc";
+		mediatek,auxadc = <&auxadc>;
+		mediatek,apmixedsys = <&apmixed>;
+		nvmem-cells = <&thermal_calibration>;
+		nvmem-cell-names = "calibration-data";
+	};
 };
 
 / {
@@ -93,6 +126,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x000>;
 		};
 
@@ -100,6 +134,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x001>;
 		};
 
@@ -107,6 +142,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x002>;
 		};
 
@@ -114,6 +150,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x003>;
 		};
 
@@ -121,6 +158,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x100>;
 		};
 
@@ -128,6 +166,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x101>;
 		};
 
@@ -135,6 +174,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x102>;
 		};
 
@@ -142,6 +182,7 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
+			#cooling-cells = <2>;
 			reg = <0x103>;
 		};
 	};

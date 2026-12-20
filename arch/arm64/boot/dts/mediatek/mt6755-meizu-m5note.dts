@@ -105,6 +105,65 @@
 			wakeup-source;
 		};
 	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			thermal-sensors = <&thermal>;
+
+			trips {
+				cpu_trip0: trip-point0 {
+					temperature = <65000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				cpu_trip1: trip-point1 {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				cpu_trip2: trip-point2 {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				cpu_trip3: trip-point3 {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				cpu_crit: trip-point4 {
+					temperature = <117000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_trip0>;
+					cooling-device = <&cpu0 0 2>,
+							 <&cpu4 0 2>;
+				};
+				map1 {
+					trip = <&cpu_trip1>;
+					cooling-device = <&cpu0 0 4>,
+							 <&cpu4 0 3>;
+				};
+				map2 {
+					trip = <&cpu_trip2>;
+					cooling-device = <&cpu0 0 5>,
+							 <&cpu4 0 5>;
+				};
+				map3 {
+					trip = <&cpu_trip3>;
+					cooling-device = <&cpu0 0 7>,
+							 <&cpu4 0 7>;
+				};
+			};
+		};
+	};
 };
 
 /* MT6351 audio codec: MFD-ячейка "mediatek,mt6351-sound" (drivers/mfd/mt6397-core.c) */

@@ -13,6 +13,12 @@
 #include "clk-gate.h"
 #include "clk-mtk.h"
 
+static const struct mtk_gate_regs infra0_cg_regs = {
+	.set_ofs = 0x0080,
+	.clr_ofs = 0x0084,
+	.sta_ofs = 0x0090,
+};
+
 static const struct mtk_gate_regs infra1_cg_regs = {
 	.set_ofs = 0x0088,
 	.clr_ofs = 0x008c,
@@ -25,16 +31,25 @@ static const struct mtk_gate_regs infra2_cg_regs = {
 	.sta_ofs = 0x00ac,
 };
 
-static const struct mtk_gate infra_audio_gates[] = {
+static const struct mtk_gate infra_gates[] = {
 	GATE_MTK(CLK_INFRA_AUDIO, "infra_audio", "aud_intbus_sel",
 		 &infra1_cg_regs, 25, &mtk_clk_gate_ops_setclr),
 	GATE_MTK(CLK_INFRA_AUDIO_26M_BCLK, "infra_audio26mbclk", "clk26m",
 		 &infra2_cg_regs, 4, &mtk_clk_gate_ops_setclr),
+	/*
+	 * The topckgen parent muxes for THERM/AUXADC are left as the
+	 * bootloader configured them; the gate bit is all the thermal
+	 * driver needs to toggle.
+	 */
+	GATE_MTK(CLK_INFRA_THERM, "infra_therm", "clk26m",
+		 &infra0_cg_regs, 10, &mtk_clk_gate_ops_setclr),
+	GATE_MTK(CLK_INFRA_AUXADC, "infra_auxadc", "clk26m",
+		 &infra1_cg_regs, 10, &mtk_clk_gate_ops_setclr),
 };
 
 static const struct mtk_clk_desc infra_desc = {
-	.clks = infra_audio_gates,
-	.num_clks = ARRAY_SIZE(infra_audio_gates),
+	.clks = infra_gates,
+	.num_clks = ARRAY_SIZE(infra_gates),
 };
 
 static const struct of_device_id of_match_clk_mt6755_infracfg[] = {

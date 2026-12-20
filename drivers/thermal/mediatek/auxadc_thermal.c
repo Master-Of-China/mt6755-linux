@@ -297,6 +297,19 @@ enum mtk_thermal_version {
 #define MT8365_TS2 1
 #define MT8365_TS3 2
 
+/* MT6755 */
+#define MT6755_TEMP_AUXADC_CHANNEL 11
+#define MT6755_CALIBRATION 165
+#define MT6755_NUM_CONTROLLER 1
+#define MT6755_NUM_ZONES 3
+#define MT6755_NUM_SENSORS 5
+#define MT6755_NUM_SENSORS_PER_ZONE 3
+#define MT6755_TS1 0
+#define MT6755_TS2 1
+#define MT6755_TS3 2
+#define MT6755_TS4 3
+#define MT6755_TSABB 4
+
 struct mtk_thermal;
 
 struct thermal_bank_cfg {
@@ -468,6 +481,64 @@ static const int mt8365_mux_values[MT8365_NUM_SENSORS] = { 0, 1, 2 };
 static const int mt8365_tc_offset[MT8365_NUM_CONTROLLER] = { 0 };
 
 static const int mt8365_vts_index[MT8365_NUM_SENSORS] = { VTS1, VTS2, VTS3 };
+
+/*
+ * MT6755 has three thermal banks:
+ *   bank0: CPU cluster 0 (MCU4)
+ *   bank1: SOC/GPU (MCU1, MCU3, MCU2)
+ *   bank2: CPU cluster 1 (MCU4)
+ * Sensor order in bank1 matches the vendor driver and its PNP slots.
+ */
+static const int mt6755_bank_data[MT6755_NUM_ZONES][3] = {
+	{ MT6755_TS4 },
+	{ MT6755_TS1, MT6755_TS3, MT6755_TS2 },
+	{ MT6755_TS4 },
+};
+
+static const int mt6755_msr[MT6755_NUM_SENSORS_PER_ZONE] = {
+	TEMP_MSR0, TEMP_MSR1, TEMP_MSR2
+};
+
+static const int mt6755_adcpnp[MT6755_NUM_SENSORS_PER_ZONE] = {
+	TEMP_ADCPNP0, TEMP_ADCPNP1, TEMP_ADCPNP2
+};
+
+static const int mt6755_mux_values[MT6755_NUM_SENSORS] = { 0, 1, 2, 3, 16 };
+static const int mt6755_tc_offset[MT6755_NUM_CONTROLLER] = { 0x0 };
+
+static const int mt6755_vts_index[MT6755_NUM_SENSORS] = {
+	VTS1, VTS2, VTS3, VTS4, VTSABB
+};
+
+static const struct mtk_thermal_data mt6755_thermal_data = {
+	.auxadc_channel = MT6755_TEMP_AUXADC_CHANNEL,
+	.num_banks = MT6755_NUM_ZONES,
+	.num_sensors = MT6755_NUM_SENSORS,
+	.vts_index = mt6755_vts_index,
+	.cali_val = MT6755_CALIBRATION,
+	.num_controller = MT6755_NUM_CONTROLLER,
+	.controller_offset = mt6755_tc_offset,
+	.need_switch_bank = true,
+	.bank_data = {
+		{
+			.num_sensors = 1,
+			.sensors = mt6755_bank_data[0],
+		}, {
+			.num_sensors = 3,
+			.sensors = mt6755_bank_data[1],
+		}, {
+			.num_sensors = 1,
+			.sensors = mt6755_bank_data[2],
+		},
+	},
+	.msr = mt6755_msr,
+	.adcpnp = mt6755_adcpnp,
+	.sensor_mux_values = mt6755_mux_values,
+	.version = MTK_THERMAL_V1,
+	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON1,
+	.apmixed_buffer_ctl_mask = ~(u32)0x30,
+	.apmixed_buffer_ctl_set = 0,
+};
 
 /*
  * The MT8173 thermal controller has four banks. Each bank can read up to
@@ -1158,6 +1229,10 @@ static const struct of_device_id mtk_thermal_of_match[] = {
 	{
 		.compatible = "mediatek,mt8365-thermal",
 		.data = (void *)&mt8365_thermal_data,
+	},
+	{
+		.compatible = "mediatek,mt6755-thermal",
+		.data = (void *)&mt6755_thermal_data,
 	}, {
 	},
 };
