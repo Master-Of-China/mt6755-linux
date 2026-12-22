@@ -151,6 +151,7 @@ static const struct mtk_mmsys_driver_data mt6755_mmsys_driver_data = {
 
 struct mtk_mmsys {
 	void __iomem *regs;
+	void __iomem *larb0_regs;
 	const struct mtk_mmsys_driver_data *data;
 	struct platform_device *clks_pdev;
 	struct platform_device *drm_pdev;
@@ -160,6 +161,25 @@ struct mtk_mmsys {
 	bool rpm_enabled;
 	u32 saved_cg0;
 	u32 saved_cg1;
+	u32 saved_larb0[6];
+};
+
+/*
+ * SMI LARB0 lives in the DIS power domain on MT6755 but mainline has no
+ * MT6755 SMI/IOMMU driver.  The bootloader leaves the display ports in
+ * physical-address mode (MMU_EN bit cleared); power-on resets the register
+ * to all-MMU-enabled, which makes OVL/RDMA reads return zero.  Keep the
+ * LARB0 MMU/security/domain configuration across DIS power cycles.
+ */
+#define MT6755_SMI_LARB0_BASE		0x14015000
+#define MT6755_SMI_LARB0_SIZE		0x1000
+static const u16 mt6755_larb0_offsets[] = {
+	0xfc0,	/* SMI_LARB_MMU_EN */
+	0xfc4,	/* SMI_LARB_SEC_EN */
+	0xfd0,	/* SMI_LARB_DOMN_0 */
+	0xfd4,	/* SMI_LARB_DOMN_1 */
+	0xfd8,	/* SMI_LARB_DOMN_2 */
+	0xfdc,	/* SMI_LARB_DOMN_3 */
 };
 
 /*
@@ -392,8 +412,16 @@ static const struct reset_control_ops mtk_mmsys_reset_ops = {
 
 static void mtk_mmsys_save_cg(struct mtk_mmsys *mmsys)
 {
+	int i;
+
 	mmsys->saved_cg0 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON0);
 	mmsys->saved_cg1 = readl(mmsys->regs + MTK_MMSYS_DISP_CG_CON1);
+
+	if (!mmsys->larb0_regs)
+		return;
+	for (i = 0; i < ARRAY_SIZE(mt6755_larb0_offsets); i++)
+		mmsys->saved_larb0[i] = readl(mmsys->larb0_regs +
+					      mt6755_larb0_offsets[i]);
 }
 
 static void mtk_mmsys_restore_cg(struct mtk_mmsys *mmsys)
@@ -409,17 +437,27 @@ static void mtk_mmsys_restore_cg(struct mtk_mmsys *mmsys)
 	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR1);
 }
 
+static void mtk_mmsys_restore_larb0(struct mtk_mmsys *mmsys)
+{
+	int i;
+
+	if (!mmsys->larb0_regs)
+		return;
+	for (i = 0; i < ARRAY_SIZE(mt6755_larb0_offsets); i++)
+		writel(mmsys->saved_larb0[i], mmsys->larb0_regs +
+					     mt6755_larb0_offsets[i]);
+}
+
 static void mtk_mmsys_gate_clocks(struct mtk_mmsys *mmsys)
 {
 	/*
-	 * Match the vendor power-down order: stop the DISP clock branches
-	 * before the DIS MTCMOS domain is switched off.  Keep the SMI common
-	 * and SMI LARB0 clocks (CG0 bits 0 and 1) running, as the vendor
-	 * bootup/power-down path does.  Letting the module clocks run into a
-	 * powered-off domain leaves the display blocks in an unusable state
-	 * even though their registers are restored after power-on.
+	 * Match the vendor power-down order: stop all DISP clock branches
+	 * (including SMI common/LARB0) before the DIS MTCMOS domain is
+	 * switched off.  Letting the module clocks run into a powered-off
+	 * domain leaves the display blocks in an unusable state even though
+	 * their registers are restored after power-on.
 	 */
-	writel(MTK_MMSYS_DISP_CG0_MASK & ~GENMASK(1, 0),
+	writel(MTK_MMSYS_DISP_CG0_MASK,
 	       mmsys->regs + MTK_MMSYS_DISP_CG_SET0);
 	writel(MTK_MMSYS_DISP_CG1_MASK,
 	       mmsys->regs + MTK_MMSYS_DISP_CG_SET1);
@@ -465,6 +503,7 @@ static int mtk_mmsys_runtime_resume(struct device *dev)
 
 	/* The register block lost its state while DIS was off. */
 	mtk_mmsys_restore_cg(mmsys);
+	mtk_mmsys_restore_larb0(mmsys);
 
 	return 0;
 }
@@ -494,6 +533,7 @@ static int mtk_mmsys_resume(struct device *dev)
 	if (!mmsys || !mmsys->data->has_disp_power)
 		return 0;
 	mtk_mmsys_restore_cg(mmsys);
+	mtk_mmsys_restore_larb0(mmsys);
 	return 0;
 }
 
@@ -554,6 +594,13 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 	}
 
 	mmsys->data = of_device_get_match_data(&pdev->dev);
+
+	if (mmsys->data->has_disp_power) {
+		mmsys->larb0_regs = devm_ioremap(dev, MT6755_SMI_LARB0_BASE,
+						 MT6755_SMI_LARB0_SIZE);
+		if (!mmsys->larb0_regs)
+			dev_warn(dev, "failed to map SMI LARB0 registers\n");
+	}
 
 	if (mmsys->data->num_resets > 0) {
 		spin_lock_init(&mmsys->lock);
