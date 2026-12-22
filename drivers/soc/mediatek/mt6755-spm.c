@@ -63,6 +63,7 @@
 #define PCM_EVENT_VECTOR0	0x040
 #define PCM_REG0_DATA		0x100
 #define PCM_REG1_DATA		0x104
+#define PCM_REG15_DATA		0x13c
 #define PCM_FSM_STA		0x178
 
 #define PCM_RF_SYNC_R0		BIT(16)
@@ -567,7 +568,7 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 	 */
 	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
 	if (r1 == 1) {
-		u32 con1_saved, sta, r0, val0;
+		u32 con1_saved, sta, r0, val0, r15, fsm;
 		int retry = 0;
 
 		regmap_read(spm->spm, SPM_WAKEUP_EVENT_MASK, &con1_saved);
@@ -597,9 +598,26 @@ static int mt6755_spm_pcm_load(struct mt6755_spm *spm, const char *name)
 		regmap_write(spm->spm, PCM_CON1,
 			     SPM_REGWR_CFG_KEY |
 			     (con1_saved & ~PCM_TIMER_EN));
-		if (retry >= 2000)
-			dev_warn(spm->dev,
-				 "PCM did not ack the recovery wakeup\n");
+
+		/*
+		 * Vendor __spm_reset_and_init_pcm(): the root IRQ ack can
+		 * time out even when the PCM already returned to its idle
+		 * state (r15 == 0 and FSM == default).  Check the real state
+		 * instead of warning on every subsequent kick.
+		 */
+		regmap_read(spm->spm, PCM_REG15_DATA, &r15);
+		regmap_read(spm->spm, PCM_FSM_STA, &fsm);
+		regmap_read(spm->spm, SPM_IRQ_STA, &sta);
+		if (retry >= 2000) {
+			if (r15 == 0 && (fsm & 0x7fffff) == PCM_FSM_STA_DEF)
+				dev_dbg(spm->dev,
+					"PCM recovery idle without IRQ ack (fsm=0x%08x)\n",
+					fsm);
+			else
+				dev_err(spm->dev,
+					"PCM not idle after recovery wakeup: r15=0x%08x fsm=0x%08x irq=0x%08x\n",
+					r15, fsm, sta);
+		}
 	}
 
 	if (!p->code_buf) {
@@ -984,19 +1002,20 @@ DEFINE_SHOW_ATTRIBUTE(pcm);
 static int state_show(struct seq_file *s, void *unused)
 {
 	struct mt6755_spm *spm = s->private;
-	u32 con0, con1, ptr, len, fsm, r1;
+	u32 con0, con1, ptr, len, fsm, r1, r15;
 
 	regmap_read(spm->spm, PCM_CON0, &con0);
 	regmap_read(spm->spm, PCM_CON1, &con1);
 	regmap_read(spm->spm, PCM_IM_PTR, &ptr);
 	regmap_read(spm->spm, PCM_IM_LEN, &len);
 	regmap_read(spm->spm, PCM_REG1_DATA, &r1);
+	regmap_read(spm->spm, PCM_REG15_DATA, &r15);
 	regmap_read(spm->spm, PCM_FSM_STA, &fsm);
 
 	seq_printf(s, "PCM_CON0=0x%08x PCM_CON1=0x%08x\n", con0, con1);
 	seq_printf(s, "IM_PTR=0x%08x IM_LEN=0x%08x\n", ptr, len);
-	seq_printf(s, "REG1_DATA=0x%08x FSM_STA=0x%08x (def 0x%08x)\n",
-		   r1, fsm, PCM_FSM_STA_DEF);
+	seq_printf(s, "REG1_DATA=0x%08x REG15_DATA=0x%08x FSM_STA=0x%08x (def 0x%08x)\n",
+		   r1, r15, fsm, PCM_FSM_STA_DEF);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(state);
