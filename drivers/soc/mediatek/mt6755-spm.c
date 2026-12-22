@@ -1599,15 +1599,17 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	/*
 	 * Keep EINT armed even in timer mode: the RTC alarm is the fallback
 	 * if the PCM timer value is wrong.  In chunked mode allow the PCM
-	 * timer, user keys/EINT and the modem/CLDMA wake sources; CONN2AP
-	 * and CONN_WDT stay out until the Wi-Fi PM path is fixed, otherwise
-	 * every chunk is cut short by CONNSYS traffic.
+	 * timer, user keys/EINT, CCIF and MD1_WDT.  CLDMA is deliberately
+	 * excluded: the modem log stream produces CLDMA RX interrupts every
+	 * few hundred ms and would cut every chunk short (CLDMA context is
+	 * restored on the next uplink send by md1_cldma anyway).  CONN2AP
+	 * and CONN_WDT stay out until the Wi-Fi PM path is fixed too.
 	 */
 	if (timer_only || (s2idle_chunked && s2idle_cpu_pdn))
 		c.wake_src = WAKE_SRC_PCM_TIMER | WAKE_SRC_EINT |
 			     WAKE_SRC_EINT_SECURE | WAKE_SRC_KP_IRQ |
 			     WAKE_SRC_CCIF0 | WAKE_SRC_CCIF1 |
-			     WAKE_SRC_MD1_WDT | WAKE_SRC_CLDMA;
+			     WAKE_SRC_MD1_WDT;
 	else
 		c.wake_src = WAKE_SRC_FOR_SUSPEND;
 
