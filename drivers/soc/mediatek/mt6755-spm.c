@@ -50,6 +50,9 @@
 #define SPM_PWR_STATUS_2ND	0x184
 #define SPM_POWER_ON_VAL0	0x004
 #define SPM_POWER_ON_VAL1	0x008
+#define SPM_MD1_PWR_CON		0x320
+#define SPM_C2K_PWR_CON		0x328
+#define SPM_CONN_PWR_CON	0x32c
 
 #define PCM_CON0		0x018
 #define PCM_CON1		0x01c
@@ -319,7 +322,8 @@ struct mt6755_spm {
 	u32 gic_saved[MT6755_GIC_ENABLE_WORDS];
 	u16 pmic_auxadc_ck_pdn_hwen;
 	u16 pmic_efuse_ck_pdn;
-	bool pmic_ck_saved;
+	bool pmic_auxadc_ck_saved;
+	bool pmic_efuse_ck_saved;
 	struct regmap *infracfg;
 	void __iomem *pcm_mem;
 	phys_addr_t pcm_mem_phys;
@@ -369,11 +373,10 @@ MODULE_PARM_DESC(allow_smp, "Allow the PCM kick with secondary CPUs online; defa
 static unsigned int suspend_flags =
 	SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN |
 	SPM_FLAG_DIS_DDRPHY_PDN | SPM_FLAG_DIS_DPD |
-	SPM_FLAG_DIS_MD_INFRA_PDN |
 	SPM_FLAG_DIS_VCORE_DVS | SPM_FLAG_DIS_VCORE_DFS |
 	SPM_FLAG_DIS_VPROC_VSRAM_DVS;
 module_param(suspend_flags, uint, 0644);
-MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default: keep CPU/INFRA/DDRPHY/MD and rails on)");
+MODULE_PARM_DESC(suspend_flags, "PCM flags for the first suspend tests (default: keep CPU/INFRA/DDRPHY and rails on; MD infra flag is derived from MD1/C2K/CONN power state)");
 
 static unsigned int suspend_timer = 2;
 module_param(suspend_timer, uint, 0644);
@@ -1109,6 +1112,19 @@ static void mt6755_spm_write(struct mt6755_spm *spm, u32 off, u32 v)
 	regmap_write(spm->spm, off, v);
 }
 
+/* Vendor is_md_c2k_conn_power_off(): true only when MD1, C2K and CONN are
+ * all in their powered-off state (PWR_CON low bits == 0x12). */
+static bool mt6755_spm_md_c2k_conn_off(struct mt6755_spm *spm)
+{
+	u32 md1 = mt6755_spm_read(spm, SPM_MD1_PWR_CON);
+	u32 c2k = mt6755_spm_read(spm, SPM_C2K_PWR_CON);
+	u32 conn = mt6755_spm_read(spm, SPM_CONN_PWR_CON);
+
+	return (md1 & 0x1f) == 0x12 &&
+	       (c2k & 0x1f) == 0x12 &&
+	       (conn & 0x1f) == 0x12;
+}
+
 static void
 mt6755_spm_set_power_control(struct mt6755_spm *spm,
 			     const struct mt6755_pwr_ctrl *c)
@@ -1571,6 +1587,14 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 		seconds = 3600;
 
 	c.pcm_flags = suspend_flags;
+	/* Vendor __spm_check_md_pdn_power_control(): only disable MD infra
+	 * PDN when MD1/C2K/CONN are all powered off.  With an active modem
+	 * the flag must stay clear or the modem/CLDMA PDN context is lost
+	 * across the kick. */
+	if (mt6755_spm_md_c2k_conn_off(spm))
+		c.pcm_flags |= SPM_FLAG_DIS_MD_INFRA_PDN;
+	else
+		c.pcm_flags &= ~SPM_FLAG_DIS_MD_INFRA_PDN;
 	c.timer_val = seconds * 32768;
 	/*
 	 * Keep EINT armed even in timer mode: the RTC alarm is the fallback
@@ -1588,8 +1612,11 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 	mt6755_spm_set_power_control(spm, &c);
 	mt6755_spm_set_wakeup_event(spm, &c);
 	dev_info(spm->dev,
-		 "suspend: pwr_ctrl set, timer=%u flags=0x%x wake=0x%x\n",
-		 c.timer_val, c.pcm_flags, c.wake_src);
+		 "suspend: pwr_ctrl set, timer=%u flags=0x%x wake=0x%x md1_pwr=%#x c2k_pwr=%#x conn_pwr=%#x\n",
+		 c.timer_val, c.pcm_flags, c.wake_src,
+		 mt6755_spm_read(spm, SPM_MD1_PWR_CON),
+		 mt6755_spm_read(spm, SPM_C2K_PWR_CON),
+		 mt6755_spm_read(spm, SPM_CONN_PWR_CON));
 
 	/* Make sure a stale SW interrupt cannot look like a PCM return. */
 	mt6755_spm_write(spm, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
@@ -1764,20 +1791,36 @@ static int mt6755_spm_kick_atomic(struct mt6755_spm *spm, bool timer_only,
 static void mt6755_spm_pmic_pre(struct mt6755_spm *spm)
 {
 	u16 v;
+	bool all_off;
 
 	if (!spm->pwrap)
 		return;
 
-	spm->pmic_ck_saved = false;
+	all_off = mt6755_spm_md_c2k_conn_off(spm);
+	spm->pmic_auxadc_ck_saved = false;
+	spm->pmic_efuse_ck_saved = false;
+
+	/* Vendor __spm_pmic_pg_force_on() is unconditional. */
+	mt6755_pmic_rmw(MT6351_STRUP_CON4, 1, 15, 1);
+	mt6755_pmic_rmw(MT6351_STRUP_CON6, 1, 9, 1);
+
+	/* __spm_backup_pmic_ck_pdn(): only when all MD/C2K/CONN are off.
+	 * With an active modem leave AUXADC/EFUSE clocks untouched. */
+	if (!all_off) {
+		dev_dbg(spm->dev,
+			"suspend: MD/C2K/CONN active, keep PMIC CK settings\n");
+		return;
+	}
 	if (!mt6755_pmic_read(MT6351_TOP_CKHWEN_CON0, &v)) {
 		spm->pmic_auxadc_ck_pdn_hwen = (v >> 3) & 1;
-		spm->pmic_ck_saved = true;
+		spm->pmic_auxadc_ck_saved = true;
+		mt6755_pmic_rmw(MT6351_TOP_CKHWEN_CON0, 1, 3, 0);
 	}
-	mt6755_pmic_rmw(MT6351_TOP_CKHWEN_CON0, 1, 3, 0);
-
-	if (!mt6755_pmic_read(MT6351_TOP_CKPDN_CON3, &v))
+	if (!mt6755_pmic_read(MT6351_TOP_CKPDN_CON3, &v)) {
 		spm->pmic_efuse_ck_pdn = (v >> 2) & 1;
-	mt6755_pmic_rmw(MT6351_TOP_CKPDN_CON3, 1, 2, 1);
+		spm->pmic_efuse_ck_saved = true;
+		mt6755_pmic_rmw(MT6351_TOP_CKPDN_CON3, 1, 2, 1);
+	}
 }
 
 static void mt6755_spm_pmic_post(struct mt6755_spm *spm)
@@ -1785,12 +1828,17 @@ static void mt6755_spm_pmic_post(struct mt6755_spm *spm)
 	if (!spm->pwrap)
 		return;
 
-	if (spm->pmic_ck_saved) {
+	if (spm->pmic_auxadc_ck_saved) {
 		mt6755_pmic_rmw(MT6351_TOP_CKHWEN_CON0, 1, 3,
 				spm->pmic_auxadc_ck_pdn_hwen);
+		spm->pmic_auxadc_ck_saved = false;
+	}
+	if (spm->pmic_efuse_ck_saved) {
 		mt6755_pmic_rmw(MT6351_TOP_CKPDN_CON3, 1, 2,
 				spm->pmic_efuse_ck_pdn);
+		spm->pmic_efuse_ck_saved = false;
 	}
+	/* Vendor __spm_pmic_pg_force_off() is unconditional. */
 	mt6755_pmic_rmw(MT6351_STRUP_CON4, 1, 15, 0);
 	mt6755_pmic_rmw(MT6351_STRUP_CON6, 1, 9, 0);
 }
@@ -1815,8 +1863,10 @@ static noinline int mt6755_spm_kick(struct mt6755_spm *spm, bool timer_only,
 		return ret;
 	mt6755_spm_pmic_pre(spm);
 	ret = mt6755_spm_wrap_suspend_pre(spm);
-	if (ret)
+	if (ret) {
+		mt6755_spm_pmic_post(spm);
 		return ret;
+	}
 	dev_info(spm->dev, "suspend: PMIC wrap phase set\n");
 
 	if (pause_wdt)
@@ -1907,12 +1957,13 @@ static int mt6755_spm_prepare(struct device *dev)
 		spm->s2idle_saved.vendor_cirq = vendor_cirq;
 		spm->s2idle_saved.valid = true;
 
-		/* The validated CPU+INFRA PDN configuration. */
+		/* The validated CPU+INFRA PDN configuration.  The MD infra
+		 * flag is derived in mt6755_spm_kick_atomic() from the live
+		 * MD1/C2K/CONN power state, like the vendor code. */
 		suspend_flags = SPM_FLAG_DIS_DDRPHY_PDN |
 				SPM_FLAG_DIS_VCORE_DVS |
 				SPM_FLAG_DIS_VCORE_DFS |
 				SPM_FLAG_DIS_DPD |
-				SPM_FLAG_DIS_MD_INFRA_PDN |
 				SPM_FLAG_DIS_VPROC_VSRAM_DVS;
 		use_psci = true;
 		psci_state = 0x1010000;
