@@ -885,7 +885,8 @@ static void bq25890_poll_work_func(struct work_struct *work)
 	mutex_unlock(&bq->lock);
 
 	/* Reschedule every 10 seconds (matching vendor behavior) */
-	schedule_delayed_work(&bq->poll_work, msecs_to_jiffies(10000));
+	queue_delayed_work(system_freezable_wq, &bq->poll_work,
+			   msecs_to_jiffies(10000));
 }
 
 static int bq25890_chip_reset(struct bq25890_device *bq)
@@ -1529,7 +1530,8 @@ static int bq25890_probe(struct i2c_client *client)
 		dev_info(dev, "No IRQ found, falling back to polling mode (10s interval)\n");
 		bq->use_polling = true;
 		INIT_DELAYED_WORK(&bq->poll_work, bq25890_poll_work_func);
-		schedule_delayed_work(&bq->poll_work, msecs_to_jiffies(10000));
+		queue_delayed_work(system_freezable_wq, &bq->poll_work,
+				   msecs_to_jiffies(10000));
 	}
 
 	/* OTG reporting */
@@ -1602,6 +1604,10 @@ static int bq25890_suspend(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
 
+	/* No I2C polling while the adapter is suspended. */
+	if (bq->use_polling)
+		cancel_delayed_work_sync(&bq->poll_work);
+
 	/*
 	 * If charger is removed, while in suspend, make sure ADC is diabled
 	 * since it consumes slightly more power.
@@ -1632,6 +1638,10 @@ static int bq25890_resume(struct device *dev)
 
 	unlock:
 	mutex_unlock(&bq->lock);
+
+	if (bq->use_polling)
+		queue_delayed_work(system_freezable_wq, &bq->poll_work,
+				   msecs_to_jiffies(500));
 
 	return ret;
 }
