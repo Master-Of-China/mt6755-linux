@@ -678,7 +678,7 @@ static void mtk_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
-	int ret;
+	int i, ret;
 
 	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
 
@@ -692,6 +692,19 @@ static void mtk_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (ret) {
 		pm_runtime_put(comp->dev);
 		return;
+	}
+
+	/*
+	 * The DIS power domain resets the display pipeline, including the
+	 * gamma LUTs and the CCORR matrix.  DRM only sends color management
+	 * updates when color_mgmt_changed is set, which is not the case when a
+	 * previously configured CRTC is re-enabled after DPMS off.  Re-apply
+	 * the current color management state on every enable so a DIS power
+	 * cycle does not leave the pipeline with a bypassed or corrupted LUT.
+	 */
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
+		mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 	}
 
 	drm_crtc_vblank_on(crtc);
