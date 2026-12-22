@@ -59,12 +59,6 @@
 					#power-domain-cells = <0>;
 				};
 			};
-
-			power-domain@2 {
-				reg = <2>;
-				mediatek,infracfg = <&infracfg>;
-				#power-domain-cells = <0>;
-			};
 		};
 
 		spm_pcm: spm {
