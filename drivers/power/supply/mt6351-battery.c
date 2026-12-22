@@ -15,6 +15,8 @@
 #include <linux/mod_devicetable.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/pm.h>
+#include <linux/workqueue.h>
 
 /* MT6351 AUXADC registers (from upmu_hw.h) */
 #define MT6351_TOP_CKPDN_CON0          0x023A
@@ -91,6 +93,7 @@ struct mt6351_bat {
     int full_count;     /* подряд идущие подтверждения терминации */
     ktime_t last_ts;
     struct delayed_work poll_work;
+    bool suspended;
 };
 
 /* R_FG (шунт платы) в мОм — переопределяется без пересборки */
@@ -472,6 +475,9 @@ static void mt6351_bat_poll(struct work_struct *work)
                                           struct mt6351_bat, poll_work);
     int status, ua = 0, ret, pct;
 
+    if (READ_ONCE(bat->suspended))
+        return;
+
     mutex_lock(&bat->lock);
     status = mt6351_bat_status(bat);
 
@@ -564,8 +570,34 @@ static void mt6351_bat_poll(struct work_struct *work)
     }
     bat->last_pct = pct;
 
-    schedule_delayed_work(&bat->poll_work, MT6351_POLL_INTERVAL);
+    if (!READ_ONCE(bat->suspended))
+        queue_delayed_work(system_freezable_wq, &bat->poll_work,
+                           MT6351_POLL_INTERVAL);
 }
+
+static int mt6351_bat_suspend(struct device *dev)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+
+    WRITE_ONCE(bat->suspended, true);
+    cancel_delayed_work_sync(&bat->poll_work);
+    return 0;
+}
+
+static int mt6351_bat_resume(struct device *dev)
+{
+    struct mt6351_bat *bat = dev_get_drvdata(dev);
+
+    WRITE_ONCE(bat->suspended, false);
+    /* Let bq25890 and the I2C adapter resume before touching them. */
+    queue_delayed_work(system_freezable_wq, &bat->poll_work,
+                       msecs_to_jiffies(500));
+    return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6351_bat_pm_ops,
+                                mt6351_bat_suspend, mt6351_bat_resume);
+
 static int mt6351_bat_get_prop(struct power_supply *psy,
                                enum power_supply_property psp,
                                union power_supply_propval *val)
@@ -577,7 +609,8 @@ static int mt6351_bat_get_prop(struct power_supply *psy,
 
     switch (psp) {
         case POWER_SUPPLY_PROP_STATUS:
-            val->intval = mt6351_bat_status(bat);
+            val->intval = READ_ONCE(bat->suspended) ?
+                          bat->last_status : mt6351_bat_status(bat);
             break;
 
         case POWER_SUPPLY_PROP_PRESENT:
@@ -853,9 +886,8 @@ static int mt6351_bat_probe(struct platform_device *pdev)
     bat->last_ts = ktime_get();
 
     INIT_DELAYED_WORK(&bat->poll_work, mt6351_bat_poll);
-
-
-    schedule_delayed_work(&bat->poll_work, MT6351_POLL_INTERVAL);
+    queue_delayed_work(system_freezable_wq, &bat->poll_work,
+                       MT6351_POLL_INTERVAL);
 
     ret = device_create_file(&pdev->dev, &dev_attr_charge_uah);
     if (ret)
@@ -900,6 +932,7 @@ static struct platform_driver mt6351_bat_driver = {
     .driver = {
         .name = "mt6351-battery",
         .of_match_table = mt6351_bat_match,
+        .pm = pm_sleep_ptr(&mt6351_bat_pm_ops),
     },
     .probe = mt6351_bat_probe,
     .remove = mt6351_bat_remove,
