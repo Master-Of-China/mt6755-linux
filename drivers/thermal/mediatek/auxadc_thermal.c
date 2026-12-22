@@ -130,6 +130,7 @@
  */
 #define CALIB_BUF0_VALID_V1		BIT(0)
 #define CALIB_BUF1_ADC_GE_V1(x)		(((x) >> 22) & 0x3ff)
+#define CALIB_BUF1_ADC_OE_V1(x)		(((x) >> 12) & 0x3ff)
 #define CALIB_BUF0_VTS_TS1_V1(x)	(((x) >> 17) & 0x1ff)
 #define CALIB_BUF0_VTS_TS2_V1(x)	(((x) >> 8) & 0x1ff)
 #define CALIB_BUF1_VTS_TS3_V1(x)	(((x) >> 0) & 0x1ff)
@@ -183,6 +184,7 @@ enum mtk_thermal_version {
 	MTK_THERMAL_V1 = 1,
 	MTK_THERMAL_V2,
 	MTK_THERMAL_V3,
+	MTK_THERMAL_MT6755,
 };
 
 /* MT2701 thermal sensors */
@@ -534,7 +536,7 @@ static const struct mtk_thermal_data mt6755_thermal_data = {
 	.msr = mt6755_msr,
 	.adcpnp = mt6755_adcpnp,
 	.sensor_mux_values = mt6755_mux_values,
-	.version = MTK_THERMAL_V1,
+	.version = MTK_THERMAL_MT6755,
 	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON1,
 	.apmixed_buffer_ctl_mask = ~(u32)0x30,
 	.apmixed_buffer_ctl_set = 0,
@@ -791,6 +793,42 @@ static int raw_to_mcelsius_v1(struct mtk_thermal *mt, int sensno, s32 raw)
 	tmp >>= 3;
 
 	return mt->degc_cali * 500 - tmp;
+}
+
+/*
+ * MT6755 uses the vendor "room temperature" conversion (m681 mtk_tc.c
+ * raw_to_temperature_roomt): adc_oe shifts the raw code, g_x_roomt is
+ * derived per sensor from VTS + 3350 - g_oe, and the slope uses the
+ * separate o_slope_sign bit.  The generic V1 formula ignores adc_oe.
+ * Vendor returns 0.1 degC; convert to mC for the thermal core.
+ */
+static int raw_to_mcelsius_mt6755(struct mtk_thermal *mt, int sensno, s32 raw)
+{
+	s32 g_ge, g_oe, g_gain, format_1, format_2, format_3, format_4;
+	s32 t_current;
+
+	if (raw == 0)
+		return THERMAL_TEMP_INVALID;
+
+	raw &= 0xfff;
+	g_ge = ((mt->adc_ge - 512) * 10000) / 4096;
+	g_oe = mt->adc_oe - 512;
+	g_gain = 10000 + g_ge;
+
+	format_1 = mt->vts[sensno] + 3350 - g_oe;
+	format_2 = (((format_1 * 10000) / 4096) * 10000) / g_gain;
+	format_3 = (((((raw - g_oe) * 10000) >> 12) * 10000) / g_gain) -
+		   format_2;
+	format_3 = format_3 * 15 / 18;
+
+	if (mt->o_slope_sign == 0)
+		format_4 = (format_3 * 100) / (165 + mt->o_slope);
+	else
+		format_4 = (format_3 * 100) / (165 - mt->o_slope);
+	format_4 = format_4 - (format_4 << 1);
+
+	t_current = ((mt->degc_cali * 10) >> 1) + format_4; /* 0.1 degC */
+	return t_current * 100;
 }
 
 static int raw_to_mcelsius_v2(struct mtk_thermal *mt, int sensno, s32 raw)
@@ -1103,6 +1141,48 @@ static int mtk_thermal_extract_efuse_v1(struct mtk_thermal *mt, u32 *buf)
 	return 0;
 }
 
+static int mtk_thermal_extract_efuse_mt6755(struct mtk_thermal *mt, u32 *buf)
+{
+	int i;
+
+	if (!(buf[0] & CALIB_BUF0_VALID_V1))
+		return -EINVAL;
+
+	mt->adc_ge = CALIB_BUF1_ADC_GE_V1(buf[1]);
+	mt->adc_oe = CALIB_BUF1_ADC_OE_V1(buf[1]);
+
+	for (i = 0; i < mt->conf->num_sensors; i++) {
+		switch (mt->conf->vts_index[i]) {
+		case VTS1:
+			mt->vts[VTS1] = CALIB_BUF0_VTS_TS1_V1(buf[0]);
+			break;
+		case VTS2:
+			mt->vts[VTS2] = CALIB_BUF0_VTS_TS2_V1(buf[0]);
+			break;
+		case VTS3:
+			mt->vts[VTS3] = CALIB_BUF1_VTS_TS3_V1(buf[1]);
+			break;
+		case VTS4:
+			mt->vts[VTS4] = CALIB_BUF2_VTS_TS4_V1(buf[2]);
+			break;
+		case VTSABB:
+			mt->vts[VTSABB] =
+				CALIB_BUF2_VTS_TSABB_V1(buf[2]);
+			break;
+		default:
+			break;
+		}
+	}
+
+	mt->degc_cali = CALIB_BUF0_DEGC_CALI_V1(buf[0]);
+	mt->o_slope_sign = CALIB_BUF0_O_SLOPE_SIGN_V1(buf[0]);
+	mt->o_slope = CALIB_BUF0_O_SLOPE_V1(buf[0]);
+	if (CALIB_BUF1_ID_V1(buf[1]) == 0)
+		mt->o_slope = 0;
+
+	return 0;
+}
+
 static int mtk_thermal_extract_efuse_v2(struct mtk_thermal *mt, u32 *buf)
 {
 	if (!CALIB_BUF1_VALID_V2(buf[1]))
@@ -1178,6 +1258,9 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
 	switch (mt->conf->version) {
 	case MTK_THERMAL_V1:
 		ret = mtk_thermal_extract_efuse_v1(mt, buf);
+		break;
+	case MTK_THERMAL_MT6755:
+		ret = mtk_thermal_extract_efuse_mt6755(mt, buf);
 		break;
 	case MTK_THERMAL_V2:
 		ret = mtk_thermal_extract_efuse_v2(mt, buf);
@@ -1350,8 +1433,17 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v1;
 	else if (mt->conf->version == MTK_THERMAL_V2)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v2;
+	else if (mt->conf->version == MTK_THERMAL_MT6755)
+		mt->raw_to_mcelsius = raw_to_mcelsius_mt6755;
 	else
 		mt->raw_to_mcelsius = raw_to_mcelsius_v3;
+
+	if (mt->conf->version == MTK_THERMAL_MT6755)
+		dev_info(&pdev->dev,
+			 "MT6755 calibration: ge=%d oe=%d degc=%d o_slope=%d sign=%d vts=%d,%d,%d,%d,%d\n",
+			 mt->adc_ge, mt->adc_oe, mt->degc_cali, mt->o_slope,
+			 mt->o_slope_sign, mt->vts[VTS1], mt->vts[VTS2],
+			 mt->vts[VTS3], mt->vts[VTS4], mt->vts[VTSABB]);
 
 	for (ctrl_id = 0; ctrl_id < mt->conf->num_controller ; ctrl_id++)
 		for (i = 0; i < mt->conf->num_banks; i++)
