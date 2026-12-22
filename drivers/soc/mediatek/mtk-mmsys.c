@@ -27,14 +27,13 @@
 
 /*
  * Runtime PM is enabled from the first CRTC enable, so the DIS domain
- * powers off only after the display pipeline is stopped.  Keep it off by
- * default: on the M5 Note the current gate/save-restore path leaves the
- * panel black when the compositor starts, so this remains opt-in until the
- * full display state restore is implemented.
+ * powers off only after the display pipeline is stopped.  The resume path
+ * restores the DISP clock gates, SMI LARB0 MMU configuration, OVL state and
+ * color management so the next CRTC enable brings the panel back.
  */
-static bool disp_power_rpm;
+static bool disp_power_rpm = true;
 module_param(disp_power_rpm, bool, 0644);
-MODULE_PARM_DESC(disp_power_rpm, "Allow mmsys runtime PM to gate the DIS power domain (default off)");
+MODULE_PARM_DESC(disp_power_rpm, "Allow mmsys runtime PM to gate the DIS power domain (default on)");
 
 #define MMSYS_SW_RESET_PER_REG 32
 
