@@ -139,7 +139,8 @@ static ssize_t md1_at_write(struct file *file, const char __user *buf,
 
 	ret = md1_cldma_send_skb(CCCI_AT_QUEUE, skb, HZ);
 	if (ret)
-		pr_info("md1_at: write of %zu bytes failed: %d\n", count, ret);
+		pr_info_ratelimited("md1_at: write of %zu bytes failed: %d\n",
+				    count, ret);
 	return ret ? ret : count;
 }
 
