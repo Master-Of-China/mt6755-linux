@@ -83,7 +83,7 @@ static void mt6755_big_hotplug_work(struct work_struct *work)
 		}
 	}
 
-	if (first_err == -EBUSY &&
+	if ((first_err == -EBUSY || first_err == -EPERM) &&
 	    big_hotplug_retries++ < BIG_HOTPLUG_MAX_RETRIES) {
 		mod_delayed_work(system_wq, &big_hotplug_work,
 				 msecs_to_jiffies(BIG_HOTPLUG_RETRY_MS));

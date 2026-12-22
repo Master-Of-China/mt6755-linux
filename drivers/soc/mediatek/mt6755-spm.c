@@ -1920,8 +1920,10 @@ static int mt6755_spm_online_secondaries(void)
 			continue;
 		ret = add_cpu(cpu);
 		if (ret) {
-			pr_warn("mt6755-spm: cannot online cpu%u: %d\n",
-				cpu, ret);
+			/* Deferred online may briefly race with cpufreq big
+			 * hotplug; the work retries on the next tick. */
+			pr_warn_ratelimited("mt6755-spm: cannot online cpu%u: %d\n",
+					    cpu, ret);
 			if (!err)
 				err = ret;
 		}
@@ -1977,7 +1979,7 @@ static int mt6755_spm_prepare(struct device *dev)
 
 		if (!pause_wdt && s2idle_timer > 20)
 			dev_warn(spm->dev,
-				 "s2idle_timer=%us exceeds the WDT-safe window, use pause_wdt=1 for long kicks\n",
+				 "s2idle_timer=%us exceeds the 20 s WDT-safe window (30 s timeout minus 10 s margin), use pause_wdt=1 for long kicks\n",
 				 s2idle_timer);
 
 		if (num_online_cpus() != 1) {
