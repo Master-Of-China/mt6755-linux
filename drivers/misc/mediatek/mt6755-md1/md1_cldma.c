@@ -89,6 +89,7 @@
 
 #define TQSAR(q)	(CLDMA_AP_UL_START_ADDR_0 + (4 * (q)))
 #define TQSABAK(q)	(0x0804 + (4 * (q))) /* CLDMA_AP_UL_START_ADDR_BK_0 */
+#define TQCPBAK(q)	(0x0828 + (4 * (q))) /* CLDMA_AP_UL_CURRENT_ADDR_BK_0 */
 #define RQSAR(q)	(CLDMA_AP_SO_START_ADDR_0 + (4 * (q)))
 
 /* MD1 boot registers, from stock mt6755/cldma_platform.c + modem_reg_base.h */
@@ -260,6 +261,9 @@ struct md1_cldma {
 	bool exception;
 	/* Persistent crash log at the tail of the ccci-md1 reserved region. */
 	void __iomem *crash;
+	/* Uplink context restore after suspend (PDN-domain TQSAR loss). */
+	u32 restore_count;
+	u32 restore_failures;
 };
 
 static void md1_tx_work(struct work_struct *work);
@@ -3122,6 +3126,126 @@ static void md1_cldma_stop_locked(struct md1_cldma *c)
 	c->started = false;
 }
 
+/*
+ * MT6755 keeps the CLDMA AP uplink start/backup registers in the MD PDN
+ * domain while the RX side lives in AO.  A suspend/resume cycle can clear
+ * TQSAR while RX stays alive: the UL engine then never consumes TGPDs,
+ * HWO remains set and every upload ends in -ETIMEDOUT/-EBUSY.  Restore the
+ * uplink start points from the software rings and restart only UL.
+ */
+static int md1_cldma_restore_uplink_locked(struct md1_cldma *c,
+					   const char *reason)
+{
+	void __iomem *pdn = c->win[W_PDN_AP];
+	void __iomem *ao = c->win[W_AO_AP];
+	unsigned long flags;
+	u32 mask = (1u << CLDMA_QUEUE_NUM) - 1;
+	u32 old_start0, old_cur0, old_bak0, old_ul_status;
+	bool lost = false;
+	int i, q;
+
+	if (!c->started)
+		return -ENODEV;
+
+	for (q = 0; q < CLDMA_QUEUE_NUM; q++) {
+		if (!readl(pdn + TQSAR(q))) {
+			lost = true;
+			break;
+		}
+	}
+	if (!lost)
+		return 0;
+
+	old_start0 = readl(pdn + TQSAR(0));
+	old_cur0 = readl(pdn + CLDMA_AP_UL_CURRENT_ADDR_0);
+	old_bak0 = readl(ao + TQCPBAK(0));
+	old_ul_status = readl(pdn + CLDMA_AP_UL_STATUS);
+	pr_info("md1_cldma: uplink context lost (%s): start0=%#x cur0=%#x bak0=%#x ul_status=%#x so_start0=%#x\n",
+		reason, old_start0, old_cur0, old_bak0, old_ul_status,
+		readl(ao + RQSAR(0)));
+
+	/* Reclaim descriptors completed before the loss so waiters are
+	 * released and HWO slots are not mistaken for pending work. */
+	for (i = 0; i < CLDMA_QUEUE_NUM; i++)
+		md1_tx_collect(c, &c->tx[i], i);
+
+	/* Keep TX interrupts quiet while the engine is reprogrammed. */
+	writel(0xffffffff, pdn + CLDMA_AP_L2TIMSR0);
+	writel(0xffffffff, pdn + CLDMA_AP_L2TISAR0);
+	writel(0, pdn + CLDMA_AP_HPQR);
+	writel(0, pdn + CLDMA_AP_UL_CHECKSUM_EN);
+
+	for (q = 0; q < CLDMA_QUEUE_NUM; q++) {
+		struct md1_ring *ring = &c->tx[q];
+		u32 addr = 0;
+		u32 bak = readl(ao + TQCPBAK(q));
+
+		spin_lock_irqsave(&ring->lock, flags);
+		/* First pending HWO descriptor from the oldest slot.  If the
+		 * ring is idle, point the engine at the next slot to fill.
+		 * The AO backup is only used if it names an HWO descriptor of
+		 * this ring; stale values must not redirect DMA. */
+		for (i = 0; i < ring->nr; i++) {
+			int idx = (ring->done_idx + i) % ring->nr;
+			struct md1_gpd_tx *t = ring->req[idx].gpd;
+
+			if (t && (t->flags & CLDMA_GPD_FLAG_HWO)) {
+				addr = (u32)ring->req[idx].gpd_addr;
+				break;
+			}
+		}
+		if (!addr && bak) {
+			for (i = 0; i < ring->nr; i++) {
+				struct md1_gpd_tx *t = ring->req[i].gpd;
+
+				if (t && (u32)ring->req[i].gpd_addr == bak &&
+				    (t->flags & CLDMA_GPD_FLAG_HWO)) {
+					addr = bak;
+					break;
+				}
+			}
+		}
+		if (!addr)
+			addr = (u32)ring->req[ring->next_idx].gpd_addr;
+		spin_unlock_irqrestore(&ring->lock, flags);
+
+		writel(addr, pdn + TQSAR(q));
+		writel(addr, ao + TQSABAK(q));
+	}
+	wmb();
+
+	writel(mask, pdn + CLDMA_AP_UL_START_CMD);
+	readl(pdn + CLDMA_AP_UL_START_CMD); /* dummy read */
+	/* Re-open DONE interrupts only; error IRQs stay masked, matching
+	 * md1_cldma_start_locked(). */
+	writel(mask, pdn + CLDMA_AP_L2TIMCR0);
+	readl(pdn + CLDMA_AP_L2TIMCR0);
+
+	/* Verify the PDN registers survived the start command. */
+	for (q = 0; q < CLDMA_QUEUE_NUM; q++) {
+		if (!readl(pdn + TQSAR(q))) {
+			c->restore_failures++;
+			pr_err("md1_cldma: uplink restore failed (%s): start0=%#x old=%#x cur=%#x ul_status=%#x TISAR0=%#x TIMR0=%#x SO_START0=%#x\n",
+			       reason, readl(pdn + TQSAR(0)), old_start0,
+			       readl(pdn + CLDMA_AP_UL_CURRENT_ADDR_0),
+			       readl(pdn + CLDMA_AP_UL_STATUS),
+			       readl(pdn + CLDMA_AP_L2TISAR0),
+			       readl(pdn + CLDMA_AP_L2TIMR0),
+			       readl(ao + RQSAR(0)));
+			return -EIO;
+		}
+	}
+	c->restore_count++;
+	pr_info("md1_cldma: uplink restored (%s): start0=%#x->%#x cur0=%#x bak0=%#x ul_status=%#x so_start0=%#x TISAR0=%#x\n",
+		reason, old_start0, readl(pdn + TQSAR(0)),
+		readl(pdn + CLDMA_AP_UL_CURRENT_ADDR_0),
+		readl(ao + TQCPBAK(0)),
+		readl(pdn + CLDMA_AP_UL_STATUS),
+		readl(ao + RQSAR(0)),
+		readl(pdn + CLDMA_AP_L2TISAR0));
+	return 0;
+}
+
 int md1_cldma_register_rx(unsigned int queue, md1_cldma_rx_cb_t cb, void *priv)
 {
 	struct md1_cldma *c;
@@ -3188,6 +3312,12 @@ int md1_cldma_send_skb(unsigned int queue, struct sk_buff *skb,
 		mutex_unlock(&md1_cldma_api_lock);
 		dev_kfree_skb(skb);
 		return -ENODEV;
+	}
+	ret = md1_cldma_restore_uplink_locked(c, "send");
+	if (ret) {
+		mutex_unlock(&md1_cldma_api_lock);
+		dev_kfree_skb(skb);
+		return ret;
 	}
 	ring = &c->tx[queue];
 
@@ -3945,10 +4075,11 @@ static ssize_t info_show(struct device *dev, struct device_attribute *attr,
 
 	return sysfs_emit(buf,
 		"compatible=mediatek,mdcldma md_id=%u capability=%u smem_size=0x%x\n"
-		"irq=%u,%u,%u started=%c\n",
+		"irq=%u,%u,%u started=%c restore_count=%u restore_failures=%u\n",
 		c->md_id, c->capability, c->smem_size,
 		c->irq[0], c->irq[1], c->irq[2],
-		c->started ? 'y' : 'n');
+		c->started ? 'y' : 'n',
+		c->restore_count, c->restore_failures);
 }
 
 static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
