@@ -306,15 +306,30 @@ hex_dump(char *prefix, char *p, int len)
 static int
 mtk_bt_hci_open(struct hci_dev *hdev)
 {
-	int err = 0;
+	int err = MTK_WCN_BOOL_FALSE;
+	int retry;
 
 #if MTK_BT_DEBUG == 1
 	pr_err("# %s\n", __func__);
 #endif
 
-	err = mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT);
+	/*
+	 * HCI core auto-opens hci0 early during boot while WMT/STP is still
+	 * initialising.  Turn BT on once the transport is ready; otherwise
+	 * hci_power_on fails, HCI_SETUP stays set and BlueZ never sees a
+	 * controller.
+	 */
+	for (retry = 0; retry < 300; retry++) {
+		if (mtk_wcn_stp_is_ready()) {
+			err = mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT);
+			if (err == MTK_WCN_BOOL_TRUE)
+				break;
+		}
+		msleep(100);
+	}
 	if (err != MTK_WCN_BOOL_TRUE) {
-		pr_err("%s func on failed with %d\n", __func__, err);
+		pr_err("%s func on failed with %d (retry=%d)\n",
+		       __func__, err, retry);
 		return -ENODEV;
 	}
 
