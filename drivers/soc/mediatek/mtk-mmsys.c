@@ -409,6 +409,22 @@ static void mtk_mmsys_restore_cg(struct mtk_mmsys *mmsys)
 	       mmsys->regs + MTK_MMSYS_DISP_CG_CLR1);
 }
 
+static void mtk_mmsys_gate_clocks(struct mtk_mmsys *mmsys)
+{
+	/*
+	 * Match the vendor power-down order: stop the DISP clock branches
+	 * before the DIS MTCMOS domain is switched off.  Keep the SMI common
+	 * and SMI LARB0 clocks (CG0 bits 0 and 1) running, as the vendor
+	 * bootup/power-down path does.  Letting the module clocks run into a
+	 * powered-off domain leaves the display blocks in an unusable state
+	 * even though their registers are restored after power-on.
+	 */
+	writel(MTK_MMSYS_DISP_CG0_MASK & ~GENMASK(1, 0),
+	       mmsys->regs + MTK_MMSYS_DISP_CG_SET0);
+	writel(MTK_MMSYS_DISP_CG1_MASK,
+	       mmsys->regs + MTK_MMSYS_DISP_CG_SET1);
+}
+
 static int mtk_mmsys_runtime_suspend(struct device *dev)
 {
 	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
@@ -427,10 +443,12 @@ static int mtk_mmsys_runtime_suspend(struct device *dev)
 	/*
 	 * Called by genpd before the DIS domain is actually powered off.
 	 * All display engines have been stopped and the panel/DSI have been
-	 * shut down by DRM by now.  Snapshot the complete gate state; the
+	 * shut down by DRM by now.  Snapshot the complete gate state, then
+	 * gate the DISP clocks before the power domain is removed.  The
 	 * DIS power-off resets the MMSYS register block.
 	 */
 	mtk_mmsys_save_cg(mmsys);
+	mtk_mmsys_gate_clocks(mmsys);
 
 	return 0;
 }
@@ -465,6 +483,7 @@ static int mtk_mmsys_suspend(struct device *dev)
 	if (!mmsys || !mmsys->data->has_disp_power)
 		return 0;
 	mtk_mmsys_save_cg(mmsys);
+	mtk_mmsys_gate_clocks(mmsys);
 	return 0;
 }
 
