@@ -262,46 +262,55 @@ static int mtk_btif_remove(struct platform_device *pdev)
 
 int _btif_suspend(p_mtk_btif p_btif)
 {
-	int i_ret;
+	int i_ret = 0;
+	ENUM_BTIF_STATE state;
 
+	if (p_btif == NULL)
+		return -1;
 	if (_btif_state_hold(p_btif))
 		return E_BTIF_INTR;
-	if (p_btif != NULL) {
-		if (!(p_btif->enable))
-			i_ret = 0;
-		else {
-			if (_btif_state_get(p_btif) == B_S_ON) {
-				BTIF_ERR_FUNC("BTIF in ON state,",
-					"there are data need to be send or recev,suspend fail\n");
-				i_ret = -1;
-			} else {
-				/*
-				 * before disable BTIF controller and DMA controller
-				 * we need to set BTIF to ON state
-				 */
-				i_ret = _btif_exit_dpidle(p_btif);
-				if (i_ret == 0) {
-					i_ret += _btif_controller_free(p_btif);
-					i_ret = _btif_controller_tx_free(p_btif);
-					i_ret += _btif_controller_rx_free(p_btif);
-				}
-				if (i_ret != 0) {
-					BTIF_INFO_FUNC("failed\n");
-					/*Chaozhong: what if failed*/
-				} else {
-					BTIF_INFO_FUNC("succeed\n");
-					i_ret = _btif_state_set(p_btif, B_S_SUSPEND);
-					if (i_ret && _btif_init(p_btif)) {
-						/*Chaozhong:BTIF re-init failed? what to do*/
-						i_ret = _btif_state_set(p_btif,	B_S_OFF);
-					}
-				}
-			}
-		}
-	} else
-		i_ret = -1;
-	BTIF_STATE_RELEASE(p_btif);
 
+	if (!p_btif->enable) {
+		i_ret = 0;
+		goto out;
+	}
+
+	state = _btif_state_get(p_btif);
+	switch (state) {
+	case B_S_ON:
+		/*
+		 * Keep the BTIF/WMT transport alive across s2idle instead of
+		 * failing system suspend (which forced userspace to unbind the
+		 * device and broke the WMT/STP link on resume).  Wait for TX
+		 * to drain and gate the BTIF clocks like runtime dpidle.
+		 */
+		i_ret = _btif_enter_dpidle_from_on(p_btif);
+		if (!i_ret)
+			i_ret = _btif_state_set(p_btif, B_S_DPIDLE);
+		break;
+	case B_S_DPIDLE:
+	case B_S_SUSPEND:
+		i_ret = 0;
+		break;
+	case B_S_OFF:
+	default:
+		/*
+		 * Legacy IPO path: disable the controller and let resume
+		 * re-initialise it.
+		 */
+		i_ret = _btif_exit_dpidle(p_btif);
+		if (i_ret == 0) {
+			i_ret += _btif_controller_free(p_btif);
+			i_ret = _btif_controller_tx_free(p_btif);
+			i_ret += _btif_controller_rx_free(p_btif);
+		}
+		if (!i_ret)
+			i_ret = _btif_state_set(p_btif, B_S_SUSPEND);
+		break;
+	}
+
+out:
+	BTIF_STATE_RELEASE(p_btif);
 	return i_ret;
 }
 
@@ -404,6 +413,8 @@ int _btif_resume(p_mtk_btif p_btif)
 		state = _btif_state_get(p_btif);
 		if (!(p_btif->enable))
 			i_ret = 0;
+		else if (state == B_S_DPIDLE)
+			i_ret = _btif_exit_dpidle(p_btif);
 		else if (state == B_S_SUSPEND)
 			i_ret = _btif_enter_dpidle(p_btif);
 		else
