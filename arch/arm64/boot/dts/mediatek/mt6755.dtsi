@@ -32,6 +32,12 @@
 		reg = <0 0x15000000 0 0x1000>;
 	};
 
+	mfgsys: syscon@13000000 {
+		compatible = "mediatek,mt6755-mfgsys", "syscon";
+		reg = <0 0x13000000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
 	isp: syscon@15004000 {
 		compatible = "mediatek,mt6755-isp", "syscon";
 		reg = <0 0x15004000 0 0x5000>;
@@ -56,6 +62,8 @@
 				power-domain@1 {
 					reg = <1>;
 					mediatek,infracfg = <&infracfg>;
+					clocks = <&mfgsys CLK_MFG_BG3D>;
+					clock-names = "mfg_bg3d";
 					#power-domain-cells = <0>;
 				};
 			};
@@ -357,6 +365,22 @@ pwrap: pwrap@1000d000 {
 				regulator-name = "vibr";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
+			};
+
+			/*
+			 * GPU core supply (BUCK_VGPU), stock buck_vgpu.
+			 * Kept on at boot (as in stock) so early OPP/Panfrost
+			 * probe can rely on the rail; Panfrost still scales
+			 * the active VOSEL_ON field through the OPP table.
+			 */
+			mt6351_vgpu: buck_vgpu {
+				regulator-name = "vgpu";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <1393750>;
+				regulator-ramp-delay = <6250>;
+				regulator-enable-ramp-delay = <180>;
+				regulator-always-on;
+				regulator-boot-on;
 			};
 		};
 
