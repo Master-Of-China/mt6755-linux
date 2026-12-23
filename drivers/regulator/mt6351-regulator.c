@@ -28,6 +28,20 @@
 #define MT6351_LDO_EN_MASK	BIT(1)
 #define MT6351_LDO_VSEL_MASK	GENMASK(10, 8)
 
+/* GPU buck (BUCK_VGPU): EN bit0 of CON2, 7-bit VOSEL in CON4/CON5. */
+#define MT6351_BUCK_VGPU_CON0	0x0614
+#define MT6351_BUCK_VGPU_CON2	0x0618
+#define MT6351_BUCK_VGPU_CON4	0x061c
+#define MT6351_BUCK_VGPU_CON5	0x061e
+#define MT6351_BUCK_VGPU_EN_MASK	BIT(0)
+#define MT6351_BUCK_VGPU_VSEL_MASK	GENMASK(6, 0)
+#define MT6351_BUCK_VGPU_MIN_UV	600000
+#define MT6351_BUCK_VGPU_MAX_UV	1393750
+#define MT6351_BUCK_VGPU_STEP_UV	6250
+#define MT6351_BUCK_VGPU_NUM_VOLTAGES \
+	((MT6351_BUCK_VGPU_MAX_UV - MT6351_BUCK_VGPU_MIN_UV) / \
+	 MT6351_BUCK_VGPU_STEP_UV + 1)
+
 /* Voltage tables from vendor pmic.c (mt6351_*_voltages[]). */
 static const int mt6351_vcama_voltages[] = {
 	1500000, 1800000, 2500000, 2800000,
@@ -88,6 +102,52 @@ static const struct regulator_ops mt6351_ldo_ops = {
 	.map_voltage = regulator_map_voltage_iterate,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+};
+
+/*
+ * BUCK_VGPU has separate SW (CON4) and HW-active (CON5) VOSEL fields.
+ * Write both so the selector takes effect regardless of the VOSEL_CTRL
+ * state left by the bootloader.
+ */
+static int mt6351_vgpu_set_voltage_sel(struct regulator_dev *rdev,
+				       unsigned int sel)
+{
+	int ret;
+
+	ret = regmap_update_bits(rdev->regmap, MT6351_BUCK_VGPU_CON4,
+				 MT6351_BUCK_VGPU_VSEL_MASK, sel);
+	if (ret)
+		return ret;
+	return regmap_update_bits(rdev->regmap, MT6351_BUCK_VGPU_CON5,
+				  MT6351_BUCK_VGPU_VSEL_MASK, sel);
+}
+
+static const struct regulator_ops mt6351_buck_vgpu_ops = {
+	.enable = regulator_enable_regmap,
+	.disable = regulator_disable_regmap,
+	.is_enabled = regulator_is_enabled_regmap,
+	.list_voltage = regulator_list_voltage_linear,
+	.map_voltage = regulator_map_voltage_linear,
+	.get_voltage_sel = regulator_get_voltage_sel_regmap,
+	.set_voltage_sel = mt6351_vgpu_set_voltage_sel,
+};
+
+/* GPU core supply (BUCK_VGPU).  VOSEL_ON (CON5) is the active selector. */
+static const struct regulator_desc mt6351_buck_vgpu_desc = {
+	.name = "vgpu",
+	.of_match = "buck_vgpu",
+	.ops = &mt6351_buck_vgpu_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = MT6351_BUCK_VGPU_NUM_VOLTAGES,
+	.min_uV = MT6351_BUCK_VGPU_MIN_UV,
+	.uV_step = MT6351_BUCK_VGPU_STEP_UV,
+	.ramp_delay = 6250,
+	.enable_time = 180,
+	.enable_reg = MT6351_BUCK_VGPU_CON2,
+	.enable_mask = MT6351_BUCK_VGPU_EN_MASK,
+	.vsel_reg = MT6351_BUCK_VGPU_CON5,
+	.vsel_mask = MT6351_BUCK_VGPU_VSEL_MASK,
 };
 
 /* No debug sleeps: haptic playback toggles this rail in the hot path. */
@@ -235,6 +295,12 @@ static int mt6351_regulator_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 				     "failed to register vcn28\n");
+
+	rdev = devm_regulator_register(&pdev->dev, &mt6351_buck_vgpu_desc,
+				       &config);
+	if (IS_ERR(rdev))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+				     "failed to register vgpu\n");
 
 	rdev = devm_regulator_register(&pdev->dev, &mt6351_vmc_desc, &config);
 	if (IS_ERR(rdev))
