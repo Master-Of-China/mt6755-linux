@@ -30,6 +30,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6755[] = {
         .ctl_offs = 0x338,
         .pwr_sta_offs = MT6755_SPM_PWR_STATUS,
         .pwr_sta2nd_offs = MT6755_SPM_PWR_STATUS_2ND,
+        /* Vendor ctrl uses SRAM_PDN bit 8 and SRAM_PDN_ACK bit 16. */
         .sram_pdn_bits = BIT(8),
         .sram_pdn_ack_bits = BIT(16),
         .bp_infracfg = {

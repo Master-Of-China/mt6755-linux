@@ -195,6 +195,12 @@ static int scpsys_bus_protect_disable(struct scpsys_domain *pd)
 	return _scpsys_bus_protect_disable(pd->data->bp_infracfg, pd->infracfg);
 }
 
+static void scpsys_spm_poweron_config(struct scpsys *scpsys)
+{
+	if (scpsys->soc_data->spm_poweron_cfg)
+		regmap_write(scpsys->base, 0x000, scpsys->soc_data->spm_poweron_cfg);
+}
+
 static int scpsys_regulator_enable(struct regulator *supply)
 {
 	return supply ? regulator_enable(supply) : 0;
@@ -211,6 +217,9 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	struct scpsys *scpsys = pd->scpsys;
 	bool tmp;
 	int ret;
+
+	/* Vendor writes the SPM project key before every power transition. */
+	scpsys_spm_poweron_config(scpsys);
 
 	ret = scpsys_regulator_enable(pd->supply);
 	if (ret)
@@ -269,6 +278,9 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 	struct scpsys *scpsys = pd->scpsys;
 	bool tmp;
 	int ret;
+
+	/* Vendor writes the SPM project key before every power transition. */
+	scpsys_spm_poweron_config(scpsys);
 
 	ret = scpsys_bus_protect_enable(pd);
 	if (ret < 0)
