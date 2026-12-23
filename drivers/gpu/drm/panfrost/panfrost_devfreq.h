@@ -5,6 +5,8 @@
 #define __PANFROST_DEVFREQ_H__
 
 #include <linux/devfreq.h>
+#include <linux/mutex.h>
+#include <linux/pm_qos.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
 
@@ -18,6 +20,19 @@ struct panfrost_devfreq {
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	bool opp_of_table_added;
+
+	/*
+	 * Turbo OPPs (> stock ceiling) are always present in the OPP/devfreq
+	 * frequency table so that thermal cooling states stay stable. They are
+	 * gated at runtime through a max-frequency PM QoS request, disabled by
+	 * default, and toggled by the devfreq "turbo" sysfs attribute.
+	 */
+	struct dev_pm_qos_request turbo_req;
+	struct mutex turbo_lock;
+	unsigned long turbo_max_freq;
+	bool turbo_supported;
+	bool turbo_enabled;
+	bool turbo_attr_created;
 
 	ktime_t busy_time;
 	ktime_t idle_time;
