@@ -39,6 +39,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/soc/mediatek/mt6755-dvfs.h>
+#include <linux/soc/mediatek/mt6755-fhctl.h>
 
 #define APMIXED_PHYS		0x1000c000
 #define APMIXED_SIZE		0x1000
@@ -555,6 +556,7 @@ static int fhctl_set_dds(unsigned int cluster, unsigned int dds)
 	void __iomem *cfg = fhctl_base + FHCTL_CFG(pll);
 	void __iomem *mon = fhctl_base + FHCTL_MON(pll);
 	unsigned int i, val;
+	unsigned long flags;
 	u32 con1;
 
 	/* 1. sync NCPO to FHCTL DDS */
@@ -567,10 +569,14 @@ static int fhctl_set_dds(unsigned int cluster, unsigned int dds)
 	writel(0x06003c97, fhctl_base + FHCTL_SLOPE0);
 
 	/* 3. switch the PLL to FHCTL (serialised with secure DVFS) */
-	if (sema_get())
+	flags = mt6755_fhctl_lock_irqsave();
+	if (sema_get()) {
+		mt6755_fhctl_unlock_irqrestore(flags);
 		return -EBUSY;
+	}
 	write_mask(fhctl_base + FHCTL_HP_EN, BIT(pll), BIT(pll));
 	sema_put();
+	mt6755_fhctl_unlock_irqrestore(flags);
 	mb();
 
 	/* 4. request the new DDS and wait until MON reports it */
@@ -589,10 +595,12 @@ static int fhctl_set_dds(unsigned int cluster, unsigned int dds)
 		pr_err("mt6755-dvfs: PLL%u did not reach DDS 0x%x (MON 0x%x)\n",
 		       pll, dds & MASK21B, val);
 		/* Leave the PLL on register control with DVFS disabled. */
+		flags = mt6755_fhctl_lock_irqsave();
 		if (!sema_get()) {
 			write_mask(fhctl_base + FHCTL_HP_EN, BIT(pll), 0);
 			sema_put();
 		}
+		mt6755_fhctl_unlock_irqrestore(flags);
 		write_mask(cfg, FH_SFSTRX_EN | FH_FHCTLX_EN, 0);
 		writel(0, fhctl_base + FHCTL_DVFS(pll));
 		mb();
@@ -610,10 +618,12 @@ static int fhctl_set_dds(unsigned int cluster, unsigned int dds)
 			readl(apmixed_base + con1_off) & MASK21B);
 
 	/* 6. back to register control */
+	flags = mt6755_fhctl_lock_irqsave();
 	if (!sema_get()) {
 		write_mask(fhctl_base + FHCTL_HP_EN, BIT(pll), 0);
 		sema_put();
 	}
+	mt6755_fhctl_unlock_irqrestore(flags);
 	mb();
 	return 0;
 }
@@ -632,6 +642,7 @@ static void set_posdiv(unsigned int cluster, unsigned int pos)
 	unsigned int target_src = (cluster == MT6755_DVFS_CLUSTER_L) ? 1 : 2;
 	unsigned int other_src = (cluster == MT6755_DVFS_CLUSTER_L) ? 2 : 1;
 	unsigned int pll = (cluster == MT6755_DVFS_CLUSTER_L) ? 0 : 1;
+	unsigned long flags;
 	u32 con1;
 
 	/*
@@ -640,7 +651,9 @@ static void set_posdiv(unsigned int cluster, unsigned int pos)
 	 */
 	write_mask(fhctl_base + FHCTL_CFG(pll),
 		   FH_SFSTRX_EN | FH_FHCTLX_EN, 0);
+	flags = mt6755_fhctl_lock_irqsave();
 	write_mask(fhctl_base + FHCTL_HP_EN, BIT(pll), 0);
+	mt6755_fhctl_unlock_irqrestore(flags);
 
 	/*
 	 * Vendor adjust_posdiv() switches CCI to the other cluster before
@@ -698,12 +711,14 @@ static void set_posdiv(unsigned int cluster, unsigned int pos)
 static void fhctl_init(void)
 {
 	unsigned int pll;
+	unsigned long flags;
 
 	/*
 	 * Only the two ARM PLLs.  The vendor initialises all nine PLLs very
 	 * early, before display/DDR/MM PLLs are in use; doing that here would
 	 * reset clocks that other drivers already rely on.
 	 */
+	flags = mt6755_fhctl_lock_irqsave();
 	for (pll = 0; pll < 2; pll++) {
 		write_mask(fhctl_base + FHCTL_CLK_CON, BIT(pll), BIT(pll));
 		write_mask(fhctl_base + FHCTL_RST_CON, BIT(pll), 0);
@@ -713,6 +728,7 @@ static void fhctl_init(void)
 		writel(0, fhctl_base + FHCTL_UPDNLMT(pll));
 		writel(0, fhctl_base + FHCTL_DDS(pll));
 	}
+	mt6755_fhctl_unlock_irqrestore(flags);
 
 	pr_info("mt6755-dvfs: FHCTL clk=0x%x rst=0x%x hp=0x%x\n",
 		readl(fhctl_base + FHCTL_CLK_CON),

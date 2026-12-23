@@ -150,5 +150,6 @@ obj-$(CONFIG_COMMON_CLK_MT8365_VENC) += clk-mt8365-venc.o
 obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
 obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
 obj-$(CONFIG_COMMON_CLK_MT6755) += clk-mt6755-apmixed.o clk-mt6755-topckgen.o \
-				   clk-mt6755-infracfg.o clk-mt6755-audiosys.o
+				   clk-mt6755-infracfg.o clk-mt6755-audiosys.o \
+				   clk-mt6755-mfgsys.o
 obj-$(CONFIG_MT6755_CAMCLK) += clk-mt6755-cam.o

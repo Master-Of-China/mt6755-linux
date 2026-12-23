@@ -22,13 +22,20 @@
 #define CLK_TOP_AUD_INTBUS_SEL	12
 #define CLK_TOP_AUD_1_SEL	13
 #define CLK_TOP_AUD_2_SEL	14
-#define CLK_TOP_NR_CLK		15
+#define CLK_TOP_MMPLL_CK	15
+#define CLK_TOP_MFG_SEL		16
+#define CLK_TOP_NR_CLK		17
 
 /* APMIXED */
 #define CLK_APMIXED_MAINPLL	0
 #define CLK_APMIXED_APLL1	1
 #define CLK_APMIXED_APLL2	2
-#define CLK_APMIXED_NR_CLK	3
+#define CLK_APMIXED_MMPLL	3
+#define CLK_APMIXED_NR_CLK	4
+
+/* MFGSYS */
+#define CLK_MFG_BG3D		0
+#define CLK_MFG_NR_CLK		1
 
 /* INFRACFG */
 #define CLK_INFRA_AUDIO		0

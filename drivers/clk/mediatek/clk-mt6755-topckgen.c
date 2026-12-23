@@ -38,6 +38,19 @@ static const char * const aud_2_parents[] = {
 	"apll2_ck",
 };
 
+/*
+ * MFG uses clk26m or MMPLL.  The remaining two mux positions exist in
+ * hardware (univpll_d3/syspll_d3) but are not modelled here; map them to
+ * clk26m so an unexpected bootloader value cannot produce an invalid
+ * parent index.  Panfrost always selects the MMPLL parent.
+ */
+static const char * const mfg_parents[] = {
+	"clk26m",
+	"mmpll_ck",
+	"clk26m",
+	"clk26m",
+};
+
 static const struct mtk_fixed_factor top_factors[] = {
 	FACTOR_FLAGS(CLK_TOP_SYSPLL_CK, "syspll_ck", "mainpll", 1, 1, 0),
 	FACTOR_FLAGS(CLK_TOP_SYSPLL1_CK, "syspll1_ck", "mainpll", 1, 2, 0),
@@ -50,6 +63,7 @@ static const struct mtk_fixed_factor top_factors[] = {
 	FACTOR_FLAGS(CLK_TOP_SYSPLL4_D4, "syspll4_d4", "syspll4_ck", 1, 4, 0),
 	FACTOR(CLK_TOP_AD_APLL1_CK, "apll1_ck", "apll1", 1, 1),
 	FACTOR(CLK_TOP_AD_APLL2_CK, "apll2_ck", "apll2", 1, 1),
+	FACTOR(CLK_TOP_MMPLL_CK, "mmpll_ck", "mmpll", 1, 1),
 };
 
 static const struct mtk_mux top_muxes[] = {
@@ -67,6 +81,10 @@ static const struct mtk_mux top_muxes[] = {
 			       CLK_SET_RATE_PARENT, mtk_mux_gate_upd_ops),
 	GATE_CLR_SET_UPD_FLAGS(CLK_TOP_AUD_2_SEL, "aud_2_sel", aud_2_parents,
 			       0x00a0, 0, 0, 24, 1, 31, 0x0004, 26,
+			       CLK_SET_RATE_PARENT, mtk_mux_gate_upd_ops),
+	/* CLK_CFG_1 */
+	GATE_CLR_SET_UPD_FLAGS(CLK_TOP_MFG_SEL, "mfg_sel", mfg_parents,
+			       0x0050, 0, 0, 24, 2, 31, 0x0004, 7,
 			       CLK_SET_RATE_PARENT, mtk_mux_gate_upd_ops),
 };
 
